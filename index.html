@@ -81,7 +81,7 @@
     .mob-drop { right: 76px; bottom: 84px; width: 50px; height: 50px; font-size: 10px; background: rgba(245,158,11,0.78); }
     .mob-crouch { right: 128px; bottom: 84px; width: 48px; height: 48px; font-size: 10px; background: rgba(99,102,241,0.78); }
   </style>
-  <script src="https://unpkg.com/peerjs@1.5.2/dist/peerjs.min.js"></script>
+  <script src="https://unpkg.com/mqtt@5.10.1/dist/mqtt.min.js"></script>
   <script type="importmap">
     {
       "imports": {
@@ -6210,111 +6210,270 @@
     this.engine = engine;
     this.runtime = runtime;
 
-    this.clientId = 'peer_' + Math.random().toString(36).slice(2, 8);
-    this.playerName = 'Player_' + this.clientId.slice(-3).toUpperCase();
-    this.roomId = 'arena_1';
-    this.maxPlayers = 16;
+    this.clientId = 'p_' + Math.random().toString(36).slice(2, 10);
+    const savedName = this._readStorage('tguns_v21_player_name', '');
+    this.playerName = savedName || ('Oyuncu_' + this.clientId.slice(-3).toUpperCase());
+    this.roomId = 'pub-ffa-main';
+    this.roomCode = '';
+    this.roomMode = 'ffa'; // 'ffa' | 'tdm'
+    this.isPublicRoom = true;
+    this.maxPlayers = 10;
     this.team = 'ffa'; // 'ffa' | 'red' | 'blue' | 'green'
     this.avatarColor = null;
     this.connected = false;
     this.autoReconnectRoom = null;
 
+    // Transport config: dedicated Cloudflare Workers WSS or built-in free 7/24 Cloud WSS
+    this.DEFAULT_CUSTOM_WS_URL = '';
+    this.TOPIC_PREFIX = 'tguns_v21_live_9f3a';
+    this.CLOUD_BROKERS = [
+      'wss://broker.emqx.io:8084/mqtt',
+      'wss://broker.hivemq.com:8884/mqtt'
+    ];
+    this.activeBrokerIndex = 0;
+    this.customServerUrl = this._resolveInitialServerUrl();
+    this.transportMode = this.customServerUrl ? 'cf-ws' : 'cloud-wss';
+    this.activeServerLabel = this.customServerUrl
+      ? '⚡ Cloudflare Workers Edge WSS'
+      : '☁️ Ücretsiz 7/24 Bulut WSS';
+
+    // Cloud WSS (MQTT) persistent client state
+    this.mqttClient = null;
+    this.mqttConnected = false;
+    this.mqttBrokerUrl = '';
+    this._mqttConnectingPromise = null;
+    this._subscribedRoomTopics = [];
+    this._subscribedPingTopic = null;
+    this._publicRoomsCache = new Map();
+    this._lobbySubscribed = false;
+    this.heartbeatInterval = null;
+
+    // Dedicated Cloudflare Workers WebSocket state
+    this.ws = null;
+    this.wsReconnectTimer = null;
+    this.wsReconnectAttempts = 0;
+    this._manualDisconnect = false;
+
+    // Local same-browser multi-tab channel
+    this.channel = null;
+    this.syncInterval = null;
+    this.pingInterval = null;
+    this.rtcRole = 'offline'; // 'offline' | 'connecting' | 'host' | 'client' | 'local-only'
+
     // Local multiplayer combat & leaderboard stats
     this.kills = 0;
     this.deaths = 0;
 
-    // Transport channels
-    this.channel = null;
-    this.syncInterval = null;
-    this.pingInterval = null;
-    this.hostMigrationTimer = null;
-
-    // WebRTC PeerJS state (Internet P2P Room Code)
-    this.rtcPeer = null;
-    this.rtcRole = 'offline'; // 'offline' | 'connecting' | 'host' | 'client' | 'local-only'
-    this.rtcHostConn = null;
-    this.rtcClientConns = new Map(); // peerId -> DataConnection
-
-    // Client-Side Prediction & Rollback state
+    // Zero-lag netcode state (public fields preserved for RuntimeEngine compatibility)
     this.predictionEnabled = true;
-    this.rollbackEnabled = true;
-    this.simulatedPingMs = 25;
-    this.simulatedJitterMs = 8;
-    this.realRttMs = 4;
+    this.rollbackEnabled = false;
+    this.simulatedPingMs = 0;
+    this.simulatedJitterMs = 0;
+    this.realRttMs = 0;
     this.currentSeq = 0;
     this.lastAckedSeq = 0;
     this.rollbackCount = 0;
-    this.lastMeasuredPing = 25;
+    this.lastMeasuredPing = 0;
+    this._lastSentState = null;
+    this._lastSentStateAt = 0;
+    this._packetsSentLastSec = 0;
+    this._packetsRate = 0;
+    this._rateWindowStart = performance.now();
 
-    // Circular history buffer of predicted states
+    // Compatibility buffers
     this.historyBuffer = [];
-    this.maxHistorySize = 150;
+    this.maxHistorySize = 40;
     this.reconcileOffset = new THREE.Vector3(0, 0, 0);
 
     // Remote peers map: peerId -> peer object
     this.remotePeers = new Map();
 
-    // Multi-Bot AI state
+    // Smart AI Bot controls (never block human slots)
+    this.botsEnabled = this._readStorage('tguns_v21_bots_enabled', '1') !== '0';
+    this.maxBots = 3;
     this.botCounter = 0;
 
-    // Replicated Room State (Shared Variables & Placed Blocks for late joiners)
+    // Cached solid AABBs for lag-free bot collision & line-of-sight checks
+    this._solidBoxesCache = [];
+    this._solidCacheDirty = true;
+    this._solidCacheTime = 0;
+
+    // Replicated Room State
     this.sharedVars = new Map();
     this.placedWorldBlocks = [];
     this.processedHitIds = new Set();
 
-    // Chat & HUD state
+    // Chat, HUD & Lobby state
     this.chatMessages = [];
     this.localChatBubbleText = '';
     this.localChatExpireAt = 0;
     this.scoreboardOpen = false;
     this.hudMounted = false;
+    this.lobbyOpen = false;
+    this.lobbyTab = 'matchmaking';
+    this.selectedMatchMode = 'ffa';
+    this.selectedPrivateMode = 'ffa';
+    this.selectedPrivateMax = 6;
+    this.selectedPrivateBots = false;
+    this._startupHandled = false;
+    this._lastCreatedPrivateCode = '';
+    this._wasPointerLockedBeforeLobby = false;
+    this._isSearchingMatch = false;
 
     // Network event listeners registered by scripts
     this.onJoinHandlers = [];
     this.onLeaveHandlers = [];
-    this.onNetEventHandlers = []; // { eventName, fn }
+    this.onNetEventHandlers = [];
     this.onChatHandlers = [];
 
     this.ensureMultiplayerHUD();
+    this.ensureLobbyModal();
     this.bindGlobalNetShortcuts();
+  }
+
+  _readStorage(key, fallback = '') {
+    try {
+      const v = localStorage.getItem(key);
+      return v !== null && v !== undefined ? v : fallback;
+    } catch (_) {
+      return fallback;
+    }
+  }
+
+  _writeStorage(key, value) {
+    try {
+      localStorage.setItem(key, String(value));
+    } catch (_) {}
+  }
+
+  _resolveInitialServerUrl() {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const fromUrl = (params.get('server') || '').trim();
+      if (fromUrl) {
+        const norm = this._normalizeServerUrl(fromUrl);
+        if (norm) {
+          this._writeStorage('tguns_v21_server_url', norm);
+          return norm;
+        }
+      }
+    } catch (_) {}
+    const saved = this._readStorage('tguns_v21_server_url', '').trim();
+    if (saved) return this._normalizeServerUrl(saved);
+    return this.DEFAULT_CUSTOM_WS_URL || '';
+  }
+
+  _normalizeServerUrl(raw) {
+    const clean = String(raw || '').trim().replace(/\/+$/, '');
+    if (!clean) return '';
+    if (clean.startsWith('https://')) return 'wss://' + clean.slice('https://'.length);
+    if (clean.startsWith('http://')) return 'ws://' + clean.slice('http://'.length);
+    if (clean.startsWith('wss://') || clean.startsWith('ws://')) return clean;
+    if (/^[a-z0-9.-]+\.[a-z]{2,}(:\d+)?$/i.test(clean)) return 'wss://' + clean;
+    return '';
+  }
+
+  _getServerHttpBase() {
+    const wsUrl = this.customServerUrl;
+    if (!wsUrl) return '';
+    if (wsUrl.startsWith('wss://')) return 'https://' + wsUrl.slice('wss://'.length);
+    if (wsUrl.startsWith('ws://')) return 'http://' + wsUrl.slice('ws://'.length);
+    return wsUrl;
+  }
+
+  setCustomServerUrl(rawUrl) {
+    const norm = this._normalizeServerUrl(rawUrl);
+    this.customServerUrl = norm;
+    this._writeStorage('tguns_v21_server_url', norm);
+    this.transportMode = norm ? 'cf-ws' : 'cloud-wss';
+    this.activeServerLabel = norm
+      ? '⚡ Cloudflare Workers Edge WSS'
+      : '☁️ Ücretsiz 7/24 Bulut WSS';
+    this.updateLobbyUI();
+    this.updateNetworkStatusUI();
+    return norm;
   }
 
   getTeamMeta(team) {
     const map = {
-      red: { label: 'Red Team', color: '#ef4444', badge: '🔴' },
-      blue: { label: 'Blue Team', color: '#3b82f6', badge: '🔵' },
-      green: { label: 'Green Team', color: '#22c55e', badge: '🟢' },
-      ffa: { label: 'Free For All', color: '#38bdf8', badge: '⚡' }
+      red: { label: 'Kırmızı Takım', color: '#ef4444', badge: '🔴' },
+      blue: { label: 'Mavi Takım', color: '#3b82f6', badge: '🔵' },
+      green: { label: 'Yeşil Takım', color: '#22c55e', badge: '🟢' },
+      ffa: { label: 'Herkes Tek', color: '#38bdf8', badge: '⚡' }
     };
     return map[String(team || 'ffa').toLowerCase()] || map.ffa;
   }
 
   sanitizeRoomCode(roomId) {
     return (
-      String(roomId || 'arena_1')
+      String(roomId || 'pub-ffa-main')
         .trim()
         .toLowerCase()
         .replace(/[^a-z0-9_-]/g, '-')
-        .slice(0, 32) || 'arena-1'
+        .replace(/-+/g, '-')
+        .slice(0, 32) || 'pub-ffa-main'
     );
   }
 
-  getInviteUrl() {
+  _generateShortCode(len = 4) {
+    const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+    let out = '';
+    for (let i = 0; i < len; i++) {
+      out += chars[Math.floor(Math.random() * chars.length)];
+    }
+    return out;
+  }
+
+  getInviteUrl(codeOverride = '') {
     try {
       const url = new URL(window.location.href);
-      url.searchParams.set('room', this.roomId || 'arena_1');
+      const target = codeOverride || this.roomId || 'pub-ffa-main';
+      url.searchParams.set('room', target);
+      if (this.customServerUrl) {
+        url.searchParams.set('server', this.customServerUrl);
+      } else {
+        url.searchParams.delete('server');
+      }
       return url.toString();
-    } catch (e) {
+    } catch (_) {
       return window.location.href;
     }
   }
 
   isRoomHost() {
     if (!this.connected) return true;
-    return this.rtcRole === 'host' || this.rtcRole === 'local-only';
+    const humans = this.getHumanPeerIds();
+    if (humans.length === 0) return true;
+    return humans.every((id) => this.clientId <= id);
   }
 
-  // Self-bootstrapping HUD so Multiplayer Chat, Emotes, Kill Feed & Scoreboard work in Editor AND Exported HTML!
+  getHumanPeerIds() {
+    const ids = [];
+    for (const [id, p] of this.remotePeers.entries()) {
+      if (!p.isBot) ids.push(id);
+    }
+    return ids;
+  }
+
+  getHumanPlayerCount() {
+    return (this.connected ? 1 : 0) + this.getHumanPeerIds().length;
+  }
+
+  getBotCount() {
+    let n = 0;
+    for (const p of this.remotePeers.values()) {
+      if (p.isBot) n++;
+    }
+    return n;
+  }
+
+  getOnlinePlayerCount() {
+    return this.getHumanPlayerCount() + this.getBotCount();
+  }
+
+  // ==========================================
+  // IN-GAME MULTIPLAYER HUD & SCOREBOARD
+  // ==========================================
   ensureMultiplayerHUD() {
     if (this.hudMounted || typeof document === 'undefined') return;
     const hostParent = this.engine?.container?.parentElement || document.body;
@@ -6326,20 +6485,20 @@
       style.id = 'scratch3d-net-hud-styles';
       style.textContent = `
         .net-hud-root { position: absolute; inset: 0; pointer-events: none; z-index: 16; font-family: Inter, system-ui, sans-serif; }
-        .net-kill-feed { position: absolute; top: 48px; right: 12px; display: flex; flex-direction: column; gap: 5px; align-items: flex-end; max-width: 280px; }
-        .net-feed-item { background: rgba(11, 15, 28, 0.86); border-left: 3px solid #38bdf8; color: #f1f5f9; padding: 5px 10px; border-radius: 7px; font-size: 11px; font-weight: 600; backdrop-filter: blur(6px); box-shadow: 0 4px 14px rgba(0,0,0,0.4); animation: netFadeIn 0.2s ease-out; }
+        .net-kill-feed { position: absolute; top: 54px; right: 12px; display: flex; flex-direction: column; gap: 5px; align-items: flex-end; max-width: 290px; }
+        .net-feed-item { background: rgba(11, 15, 28, 0.88); border-left: 3px solid #38bdf8; color: #f1f5f9; padding: 5px 10px; border-radius: 7px; font-size: 11px; font-weight: 600; backdrop-filter: blur(6px); box-shadow: 0 4px 14px rgba(0,0,0,0.4); animation: netFadeIn 0.2s ease-out; }
         @keyframes netFadeIn { from { opacity: 0; transform: translateX(12px); } to { opacity: 1; transform: translateX(0); } }
-        .net-chat-dock { position: absolute; bottom: 32px; left: 12px; width: min(300px, calc(100% - 24px)); display: flex; flex-direction: column; gap: 6px; pointer-events: none; }
+        .net-chat-dock { position: absolute; bottom: 26px; left: 12px; width: min(300px, calc(100% - 24px)); display: flex; flex-direction: column; gap: 6px; pointer-events: none; }
         .net-chat-messages { max-height: 115px; overflow-y: auto; display: flex; flex-direction: column; gap: 3px; padding: 4px 2px; }
         .net-chat-line { background: rgba(11, 15, 28, 0.78); color: #e2e8f0; padding: 4px 8px; border-radius: 6px; font-size: 11px; line-height: 1.35; width: fit-content; max-width: 100%; word-break: break-word; border: 1px solid rgba(148,163,184,0.16); }
         .net-chat-bar { display: flex; gap: 4px; align-items: center; pointer-events: auto; }
         .net-chat-input { flex: 1; min-width: 0; background: rgba(11, 15, 28, 0.88); border: 1px solid rgba(56, 189, 248, 0.45); color: #f8fafc; border-radius: 7px; padding: 5px 9px; font-size: 11.5px; outline: none; }
         .net-chat-input:focus { border-color: #38bdf8; box-shadow: 0 0 0 2px rgba(56,189,248,0.22); }
-        .net-Quick-btn { pointer-events: auto; background: rgba(15, 23, 42, 0.88); border: 1px solid rgba(148, 163, 184, 0.28); color: #f8fafc; border-radius: 7px; padding: 4px 7px; font-size: 12px; cursor: pointer; transition: 0.15s; }
+        .net-Quick-btn { pointer-events: auto; background: rgba(15, 23, 42, 0.88); border: 1px solid rgba(148, 163, 184, 0.28); color: #f8fafc; border-radius: 7px; padding: 4px 7px; font-size: 11.5px; cursor: pointer; transition: 0.15s; font-weight: 600; }
         .net-Quick-btn:hover { background: rgba(56, 189, 248, 0.25); border-color: #38bdf8; transform: translateY(-1px); }
         .net-emote-strip { display: flex; gap: 4px; align-items: center; pointer-events: auto; flex-wrap: wrap; }
-        .net-scoreboard-modal { position: absolute; inset: 0; background: rgba(6, 9, 19, 0.76); backdrop-filter: blur(6px); display: none; align-items: center; justify-content: center; pointer-events: auto; z-index: 35; padding: 16px; }
-        .net-sb-card { width: min(560px, 96%); background: #0f1629; border: 1.5px solid rgba(56, 189, 248, 0.55); border-radius: 14px; overflow: hidden; box-shadow: 0 24px 60px rgba(0,0,0,0.75); color: #f8fafc; }
+        .net-scoreboard-modal { position: absolute; inset: 0; background: rgba(6, 9, 19, 0.76); backdrop-filter: blur(6px); display: none; align-items: center; justify-content: center; pointer-events: auto; z-index: 60; padding: 16px; }
+        .net-sb-card { width: min(580px, 96%); background: #0f1629; border: 1.5px solid rgba(56, 189, 248, 0.55); border-radius: 14px; overflow: hidden; box-shadow: 0 24px 60px rgba(0,0,0,0.75); color: #f8fafc; }
         .net-sb-header { padding: 12px 16px; background: linear-gradient(90deg, rgba(14,165,233,0.22), rgba(99,102,241,0.18)); border-bottom: 1px solid rgba(148,163,184,0.2); display: flex; justify-content: space-between; align-items: center; gap: 8px; }
         .net-sb-meta { padding: 8px 16px; background: rgba(15,23,42,0.8); display: flex; flex-wrap: wrap; gap: 10px; font-size: 11px; color: #cbd5e1; border-bottom: 1px solid rgba(148,163,184,0.14); }
         .net-sb-table { width: 100%; border-collapse: collapse; font-size: 12px; }
@@ -6351,6 +6510,40 @@
         .net-tag-hp-fill { height: 100%; background: #22c55e; transition: width 0.15s; }
         .net-tag-chat { background: #facc15; color: #0f172a; font-weight: 800; font-size: 11px; padding: 2px 8px; border-radius: 99px; margin-bottom: 2px; max-width: 170px; overflow: hidden; text-overflow: ellipsis; }
         .net-hit-flash { position: absolute; inset: 0; pointer-events: none; box-shadow: inset 0 0 55px rgba(239, 68, 68, 0.78); opacity: 0; transition: opacity 0.22s; z-index: 15; }
+
+        /* Multiplayer Lobby Modal */
+        .mp-lobby-overlay { position: absolute; inset: 0; z-index: 70; background: rgba(5, 8, 18, 0.84); backdrop-filter: blur(8px); display: none; align-items: center; justify-content: center; padding: 14px; font-family: Inter, system-ui, sans-serif; color: #f8fafc; pointer-events: auto; }
+        .mp-lobby-card { width: min(620px, 96vw); max-height: 92vh; overflow-y: auto; background: linear-gradient(165deg, #10182b 0%, #090e1c 100%); border: 1.5px solid rgba(56, 189, 248, 0.55); border-radius: 16px; box-shadow: 0 28px 70px rgba(0,0,0,0.82); display: flex; flex-direction: column; }
+        .mp-lobby-head { padding: 14px 18px; background: linear-gradient(90deg, rgba(14,165,233,0.22), rgba(99,102,241,0.18)); border-bottom: 1px solid rgba(148,163,184,0.22); display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+        .mp-lobby-title { font-size: 16px; font-weight: 800; letter-spacing: 0.02em; display: flex; align-items: center; gap: 8px; }
+        .mp-lobby-sub { font-size: 11px; color: #94a3b8; margin-top: 2px; }
+        .mp-lobby-body { padding: 14px 18px; display: flex; flex-direction: column; gap: 12px; }
+        .mp-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+        .mp-input { flex: 1; min-width: 140px; background: rgba(15,23,42,0.92); border: 1px solid rgba(148,163,184,0.35); color: #f8fafc; border-radius: 9px; padding: 9px 11px; font-size: 13px; outline: none; font-weight: 600; }
+        .mp-input:focus { border-color: #38bdf8; box-shadow: 0 0 0 2px rgba(56,189,248,0.2); }
+        .mp-status-box { padding: 9px 12px; border-radius: 10px; background: rgba(15,23,42,0.82); border: 1px solid rgba(148,163,184,0.22); font-size: 12px; color: #cbd5e1; display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+        .mp-tabs { display: flex; gap: 6px; border-bottom: 1px solid rgba(148,163,184,0.18); padding-bottom: 8px; flex-wrap: wrap; }
+        .mp-tab-btn { flex: 1; min-width: 120px; background: rgba(30,41,59,0.72); border: 1px solid rgba(148,163,184,0.24); color: #cbd5e1; padding: 8px 10px; border-radius: 9px; font-size: 12px; font-weight: 700; cursor: pointer; transition: 0.15s; }
+        .mp-tab-btn.active { background: linear-gradient(135deg, rgba(14,165,233,0.35), rgba(99,102,241,0.32)); border-color: #38bdf8; color: #fff; }
+        .mp-panel { display: none; flex-direction: column; gap: 11px; }
+        .mp-panel.active { display: flex; }
+        .mp-btn { border: 1px solid rgba(255,255,255,0.18); color: #fff; border-radius: 10px; padding: 9px 14px; font-size: 12.5px; font-weight: 800; cursor: pointer; transition: 0.15s; display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
+        .mp-btn:hover { filter: brightness(1.1); transform: translateY(-1px); }
+        .mp-btn:disabled { opacity: 0.55; cursor: not-allowed; transform: none; }
+        .mp-btn-primary { background: linear-gradient(135deg, #10b981, #059669); border-color: #6ee7b7; padding: 12px 16px; font-size: 14px; width: 100%; }
+        .mp-btn-blue { background: linear-gradient(135deg, #0284c7, #4f46e5); border-color: #7dd3fc; }
+        .mp-btn-dark { background: #1e293b; border-color: rgba(148,163,184,0.35); color: #e2e8f0; }
+        .mp-btn-red { background: rgba(220,38,38,0.85); border-color: #fca5a5; }
+        .mp-mode-chip { flex: 1; background: rgba(15,23,42,0.85); border: 1.5px solid rgba(148,163,184,0.28); color: #cbd5e1; border-radius: 10px; padding: 9px 10px; font-size: 12px; font-weight: 700; cursor: pointer; text-align: center; }
+        .mp-mode-chip.active { background: rgba(56,189,248,0.2); border-color: #38bdf8; color: #fff; }
+        .mp-section { background: rgba(15,23,42,0.65); border: 1px solid rgba(148,163,184,0.2); border-radius: 12px; padding: 12px; display: flex; flex-direction: column; gap: 9px; }
+        .mp-rooms-list { display: flex; flex-direction: column; gap: 6px; max-height: 165px; overflow-y: auto; }
+        .mp-room-item { display: flex; justify-content: space-between; align-items: center; gap: 8px; background: rgba(30,41,59,0.72); border: 1px solid rgba(148,163,184,0.22); border-radius: 9px; padding: 8px 10px; font-size: 12px; }
+        .mp-code-display { background: rgba(16,185,129,0.12); border: 1.5px dashed #34d399; border-radius: 12px; padding: 11px; text-align: center; display: flex; flex-direction: column; gap: 8px; }
+        .mp-code-text { font-family: monospace; font-size: 26px; font-weight: 900; letter-spacing: 0.14em; color: #6ee7b7; }
+        .mp-lobby-foot { padding: 11px 18px; border-top: 1px solid rgba(148,163,184,0.18); display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; background: rgba(9,14,28,0.6); }
+        .mp-label { font-size: 11px; font-weight: 700; color: #94a3b8; text-transform: uppercase; letter-spacing: 0.04em; }
+        .mp-hint { font-size: 11.5px; color: #94a3b8; line-height: 1.45; }
       `;
       document.head.appendChild(style);
     }
@@ -6366,29 +6559,28 @@
       <div class="net-chat-dock">
         <div id="net-chat-messages" class="net-chat-messages"></div>
         <div class="net-emote-strip">
-          <button type="button" class="net-Quick-btn" data-net-emote="👋 Hello!">👋</button>
-          <button type="button" class="net-Quick-btn" data-net-emote="🔥 Great!">🔥</button>
+          <button type="button" class="net-Quick-btn" data-net-emote="👋 Selam!">👋</button>
+          <button type="button" class="net-Quick-btn" data-net-emote="🔥 Harika!">🔥</button>
           <button type="button" class="net-Quick-btn" data-net-emote="😂 Haha!">😂</button>
-          <button type="button" class="net-Quick-btn" data-net-emote="⚡ Attack!">⚡</button>
+          <button type="button" class="net-Quick-btn" data-net-emote="⚡ Saldır!">⚡</button>
           <button type="button" class="net-Quick-btn" data-net-emote="🏆 GG!">🏆</button>
-          <button type="button" class="net-Quick-btn" id="btn-net-hud-sb" title="Live Players & Scoreboard (Tab)">📊 Score</button>
-          <button type="button" class="net-Quick-btn" id="btn-net-hud-bot" title="Add Smart AI Bot to Room">🤖 +Bot</button>
+          <button type="button" class="net-Quick-btn" id="btn-net-hud-sb" title="Oyuncular & Skor Tablosu">📊 Skor</button>
+          <button type="button" class="net-Quick-btn" id="btn-net-hud-lobby" title="Multiplayer Lobi">🌐 Oda</button>
+          <button type="button" class="net-Quick-btn" id="btn-net-hud-bot" title="AI Bot Ekle">🤖 +Bot</button>
         </div>
         <div class="net-chat-bar">
-          <input id="net-chat-input" class="net-chat-input" type="text" maxlength="120" placeholder="[Enter] Type online chat..." />
-          <button type="button" class="net-Quick-btn" id="btn-net-chat-send">Send</button>
+          <input id="net-chat-input" class="net-chat-input" type="text" maxlength="120" placeholder="[Enter] Sohbet yaz..." />
+          <button type="button" class="net-Quick-btn" id="btn-net-chat-send">Gönder</button>
         </div>
       </div>
 
       <div id="net-scoreboard-modal" class="net-scoreboard-modal">
         <div class="net-sb-card">
           <div class="net-sb-header">
-            <div>
-              <strong id="net-sb-title">🌐 Multiplayer Arena</strong>
-            </div>
+            <div><strong id="net-sb-title">🌐 Multiplayer Arena</strong></div>
             <div style="display:flex; gap:6px; align-items:center;">
-              <button type="button" class="net-Quick-btn" id="btn-net-sb-invite">🔗 Invite Link</button>
-              <button type="button" class="net-Quick-btn" id="btn-net-sb-close">✕ Close</button>
+              <button type="button" class="net-Quick-btn" id="btn-net-sb-invite">🔗 Davet Linki</button>
+              <button type="button" class="net-Quick-btn" id="btn-net-sb-close">✕ Kapat</button>
             </div>
           </div>
           <div id="net-sb-meta" class="net-sb-meta"></div>
@@ -6397,11 +6589,11 @@
               <thead>
                 <tr>
                   <th>#</th>
-                  <th>Player</th>
-                  <th>Team</th>
+                  <th>Oyuncu</th>
+                  <th>Takım</th>
                   <th>❤️ HP</th>
-                  <th>⚔️ Kills</th>
-                  <th>🏆 Score</th>
+                  <th>⚔️ Kill</th>
+                  <th>🏆 Skor</th>
                   <th>📶 Ping</th>
                 </tr>
               </thead>
@@ -6420,7 +6612,6 @@
     this.scoreboardModalEl = root.querySelector('#net-scoreboard-modal');
     this.hitFlashEl = root.querySelector('#net-hit-flash');
 
-    // Emote buttons
     root.querySelectorAll('[data-net-emote]').forEach((btn) => {
       btn.addEventListener('click', (e) => {
         e.stopPropagation();
@@ -6429,7 +6620,6 @@
       });
     });
 
-    // Chat input events (prevent WASD movement while typing)
     this.chatInputEl?.addEventListener('keydown', (e) => {
       e.stopPropagation();
       if (e.key === 'Enter') {
@@ -6459,8 +6649,14 @@
       this.toggleScoreboard();
     });
 
+    root.querySelector('#btn-net-hud-lobby')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.openLobbyModal();
+    });
+
     root.querySelector('#btn-net-hud-bot')?.addEventListener('click', (e) => {
       e.stopPropagation();
+      this.botsEnabled = true;
       const modes = ['hunter', 'patrol', 'friendly'];
       const mode = modes[this.botCounter % modes.length];
       this.spawnSimulatedPeerBot('', mode);
@@ -6472,19 +6668,445 @@
 
     root.querySelector('#btn-net-sb-invite')?.addEventListener('click', (e) => {
       const btn = e.currentTarget;
-      const link = this.getInviteUrl();
-      if (navigator.clipboard) {
-        navigator.clipboard.writeText(link);
-        const old = btn.textContent;
-        btn.textContent = '✅ Link Copied!';
-        setTimeout(() => { btn.textContent = old; }, 1500);
+      this._copyText(this.getInviteUrl(), btn, '✅ Link Kopyalandı!');
+    });
+  }
+
+  _copyText(text, btnEl = null, successLabel = '✅ Kopyalandı!') {
+    const done = () => {
+      if (btnEl) {
+        const old = btnEl.textContent;
+        btnEl.textContent = successLabel;
+        setTimeout(() => { btnEl.textContent = old; }, 1600);
+      }
+      this.engine?.showToast?.(successLabel, 2);
+    };
+    if (navigator.clipboard?.writeText) {
+      navigator.clipboard.writeText(text).then(done).catch(() => {
+        window.prompt('Kopyalamak için Ctrl+C yapın:', text);
+      });
+    } else {
+      window.prompt('Kopyalamak için Ctrl+C yapın:', text);
+    }
+  }
+
+  // ==========================================
+  // MULTIPLAYER LOBBY MODAL (Eşleşme + Arkadaş Odası + Sunucu)
+  // ==========================================
+  ensureLobbyModal() {
+    if (typeof document === 'undefined' || document.getElementById('mp-lobby-overlay')) return;
+    const hostParent = this.engine?.container?.parentElement || document.body;
+    if (!hostParent) return;
+
+    const modal = document.createElement('div');
+    modal.id = 'mp-lobby-overlay';
+    modal.className = 'mp-lobby-overlay';
+    modal.innerHTML = `
+      <div class="mp-lobby-card" id="mp-lobby-card">
+        <div class="mp-lobby-head">
+          <div>
+            <div class="mp-lobby-title">🌐 T-GUNS v21 Multiplayer</div>
+            <div class="mp-lobby-sub">Hızlı Eşleşme • Arkadaşla Özel Oda • Düşük Gecikme</div>
+          </div>
+          <button type="button" class="mp-btn mp-btn-dark" id="mp-btn-close-x" style="padding:5px 10px;">✕</button>
+        </div>
+
+        <div class="mp-lobby-body">
+          <div class="mp-row">
+            <span class="mp-label" style="min-width:78px;">Oyuncu Adı</span>
+            <input id="mp-player-name" class="mp-input" type="text" maxlength="20" placeholder="Takma adını yaz..." />
+          </div>
+
+          <div class="mp-status-box" id="mp-status-box">
+            <span id="mp-status-text">Hazır — Mod seçip anında maça girebilirsin.</span>
+            <span id="mp-active-invite-wrap" style="display:none; gap:6px; align-items:center;">
+              <button type="button" class="mp-btn mp-btn-dark" id="mp-btn-top-invite" style="padding:4px 9px; font-size:11px;">🔗 Davet Linki</button>
+            </span>
+          </div>
+
+          <div class="mp-tabs">
+            <button type="button" class="mp-tab-btn active" data-mp-tab="matchmaking">⚡ Hızlı Eşleşme</button>
+            <button type="button" class="mp-tab-btn" data-mp-tab="private">👥 Arkadaşla Oda</button>
+            <button type="button" class="mp-tab-btn" data-mp-tab="server">⚙️ Sunucu &amp; Performans</button>
+          </div>
+
+          <!-- TAB 1: MATCHMAKING -->
+          <div class="mp-panel active" data-mp-panel="matchmaking">
+            <div class="mp-section">
+              <div class="mp-label">Oyun Modu</div>
+              <div class="mp-row">
+                <button type="button" class="mp-mode-chip active" data-mm-mode="ffa">⚡ Herkes Tek (FFA)</button>
+                <button type="button" class="mp-mode-chip" data-mm-mode="tdm">🔴🔵 Takım Savaşı (TDM)</button>
+              </div>
+              <button type="button" class="mp-btn mp-btn-primary" id="mp-btn-matchmake">⚡ HIZLI EŞLEŞME BAŞLAT</button>
+              <div class="mp-hint">Boş yeri olan en dolu açık odayı otomatik bulur; yoksa yeni bir açık maç açar.</div>
+            </div>
+
+            <div class="mp-section">
+              <div class="mp-row" style="justify-content:space-between;">
+                <span class="mp-label">Aktif Açık Odalar</span>
+                <button type="button" class="mp-btn mp-btn-dark" id="mp-btn-refresh-rooms" style="padding:4px 10px; font-size:11px;">🔄 Yenile</button>
+              </div>
+              <div id="mp-public-rooms-list" class="mp-rooms-list">
+                <div class="mp-hint">Odaları görmek için Yenile'ye tıkla veya Hızlı Eşleşme başlat.</div>
+              </div>
+            </div>
+          </div>
+
+          <!-- TAB 2: PRIVATE FRIEND ROOM -->
+          <div class="mp-panel" data-mp-panel="private">
+            <div class="mp-section">
+              <div class="mp-label">Arkadaşla Özel Oda Oluştur</div>
+              <div class="mp-row">
+                <button type="button" class="mp-mode-chip active" data-priv-mode="ffa">⚡ FFA</button>
+                <button type="button" class="mp-mode-chip" data-priv-mode="tdm">🔴🔵 TDM</button>
+                <select id="mp-priv-max" class="mp-input" style="max-width:130px; flex:0 0 auto;">
+                  <option value="2">2 Kişi</option>
+                  <option value="4">4 Kişi</option>
+                  <option value="6" selected>6 Kişi</option>
+                  <option value="10">10 Kişi</option>
+                  <option value="16">16 Kişi</option>
+                </select>
+              </div>
+              <div class="mp-row" style="justify-content:space-between;">
+                <label style="display:flex; align-items:center; gap:7px; font-size:12.5px; cursor:pointer; color:#e2e8f0;">
+                  <input type="checkbox" id="mp-priv-bots" />
+                  🤖 Özel odada AI botlar aktif olsun
+                </label>
+              </div>
+              <button type="button" class="mp-btn mp-btn-blue" id="mp-btn-create-private" style="width:100%; padding:11px;">➕ ÖZEL ODA OLUŞTUR</button>
+
+              <div id="mp-private-created-box" class="mp-code-display" style="display:none;">
+                <div class="mp-label" style="color:#a7f3d0;">Özel Oda Kodu (Eşleşmede Görünmez)</div>
+                <div class="mp-code-text" id="mp-created-code">TG-XXXX</div>
+                <div class="mp-row" style="justify-content:center;">
+                  <button type="button" class="mp-btn mp-btn-dark" id="mp-btn-copy-code">📋 Kodu Kopyala</button>
+                  <button type="button" class="mp-btn mp-btn-blue" id="mp-btn-copy-invite">🔗 Davet Linki</button>
+                  <button type="button" class="mp-btn mp-btn-primary" id="mp-btn-enter-private" style="width:auto; padding:9px 14px; font-size:12.5px;">▶ Maça Gir</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="mp-section">
+              <div class="mp-label">Arkadaşının Odasına Katıl</div>
+              <div class="mp-row">
+                <input id="mp-join-code" class="mp-input" type="text" maxlength="32" placeholder="Oda kodu (örn: TG-7K4M)" style="text-transform:uppercase; font-family:monospace;" />
+                <button type="button" class="mp-btn mp-btn-primary" id="mp-btn-join-private" style="width:auto; padding:9px 16px; font-size:12.5px;">🚀 Odaya Katıl</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- TAB 3: SERVER & PERFORMANCE -->
+          <div class="mp-panel" data-mp-panel="server">
+            <div class="mp-section">
+              <div class="mp-label">Aktif Sunucu Altyapısı</div>
+              <div id="mp-server-active-label" style="font-size:13px; font-weight:800; color:#38bdf8;">☁️ Ücretsiz 7/24 Bulut WSS</div>
+              <div class="mp-hint" id="mp-perf-stats">Ping: -- ms • Paket Hızı: 0 pkt/sn • Delta Senkronizasyon: Açık</div>
+            </div>
+
+            <div class="mp-section">
+              <div class="mp-label">Özel Cloudflare Workers Sunucusu (İsteğe Bağlı)</div>
+              <div class="mp-hint">Kendi ücretsiz Cloudflare Workers + Durable Objects sunucunu kurduysan (<code>server/</code> klasörü) WSS adresini aşağıya yapıştır:</div>
+              <input id="mp-custom-server-input" class="mp-input" type="text" placeholder="wss://tguns-v21-server.hesabin.workers.dev" />
+              <div class="mp-row">
+                <button type="button" class="mp-btn mp-btn-blue" id="mp-btn-save-server">💾 Kaydet &amp; Kullan</button>
+                <button type="button" class="mp-btn mp-btn-dark" id="mp-btn-reset-server">🔄 Varsayılana Dön</button>
+              </div>
+            </div>
+
+            <div class="mp-section">
+              <div class="mp-label">Performans &amp; Bot Kontrolü</div>
+              <div class="mp-row" style="justify-content:space-between;">
+                <label style="display:flex; align-items:center; gap:7px; font-size:12.5px; cursor:pointer;">
+                  <input type="checkbox" id="mp-global-bots-toggle" checked />
+                  🤖 AI Botları Etkinleştir (Maks. 3 bot, gerçek oyuncu yerini kaplamaz)
+                </label>
+                <button type="button" class="mp-btn mp-btn-dark" id="mp-btn-clear-bots" style="padding:6px 10px; font-size:11.5px;">🧹 Botları Temizle</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="mp-lobby-foot">
+          <button type="button" class="mp-btn mp-btn-red" id="mp-btn-leave" style="display:none;">🚪 Odadan Ayrıl</button>
+          <span class="mp-hint" id="mp-foot-hint">Oda içindeyken <b>Enter</b>: Sohbet • <b>~</b>: Skor</span>
+          <button type="button" class="mp-btn mp-btn-dark" id="mp-btn-play-solo">🎮 Oyuna Dön</button>
+        </div>
+      </div>
+    `;
+    hostParent.appendChild(modal);
+    this.lobbyModalEl = modal;
+
+    // Prevent game keybinds from firing while typing inside lobby inputs
+    modal.querySelectorAll('input, select').forEach((el) => {
+      el.addEventListener('keydown', (e) => e.stopPropagation());
+    });
+
+    const nameInput = modal.querySelector('#mp-player-name');
+    if (nameInput) {
+      nameInput.value = this.playerName;
+      nameInput.addEventListener('change', () => {
+        const clean = nameInput.value.trim().slice(0, 20);
+        if (clean) {
+          this.playerName = clean;
+          this._writeStorage('tguns_v21_player_name', clean);
+        }
+      });
+    }
+
+    const srvInput = modal.querySelector('#mp-custom-server-input');
+    if (srvInput) srvInput.value = this.customServerUrl;
+
+    const botToggle = modal.querySelector('#mp-global-bots-toggle');
+    if (botToggle) {
+      botToggle.checked = this.botsEnabled;
+      botToggle.addEventListener('change', () => {
+        this.botsEnabled = Boolean(botToggle.checked);
+        this._writeStorage('tguns_v21_bots_enabled', this.botsEnabled ? '1' : '0');
+        if (!this.botsEnabled) this.clearBots();
+      });
+    }
+
+    // Tabs
+    modal.querySelectorAll('[data-mp-tab]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.switchLobbyTab(btn.getAttribute('data-mp-tab'));
+      });
+    });
+
+    // Matchmaking mode selector
+    modal.querySelectorAll('[data-mm-mode]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.selectedMatchMode = btn.getAttribute('data-mm-mode') || 'ffa';
+        modal.querySelectorAll('[data-mm-mode]').forEach((b) =>
+          b.classList.toggle('active', b === btn)
+        );
+      });
+    });
+
+    // Private mode selector
+    modal.querySelectorAll('[data-priv-mode]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.selectedPrivateMode = btn.getAttribute('data-priv-mode') || 'ffa';
+        modal.querySelectorAll('[data-priv-mode]').forEach((b) =>
+          b.classList.toggle('active', b === btn)
+        );
+      });
+    });
+
+    // Close / Leave
+    modal.querySelector('#mp-btn-close-x')?.addEventListener('click', () => this.closeLobbyModal());
+    modal.querySelector('#mp-btn-play-solo')?.addEventListener('click', () => this.closeLobbyModal());
+    modal.querySelector('#mp-btn-leave')?.addEventListener('click', () => {
+      this.disconnect(true);
+      this.updateLobbyUI();
+    });
+    modal.querySelector('#mp-btn-top-invite')?.addEventListener('click', (e) => {
+      this._copyText(this.getInviteUrl(), e.currentTarget, '✅ Link Kopyalandı!');
+    });
+
+    // Matchmaking actions
+    modal.querySelector('#mp-btn-matchmake')?.addEventListener('click', () => {
+      this._syncNameFromInput();
+      this.startMatchmaking(this.selectedMatchMode);
+    });
+    modal.querySelector('#mp-btn-refresh-rooms')?.addEventListener('click', () => {
+      this.refreshPublicRoomsUI();
+    });
+
+    // Private room actions
+    modal.querySelector('#mp-btn-create-private')?.addEventListener('click', () => {
+      this._syncNameFromInput();
+      const maxEl = modal.querySelector('#mp-priv-max');
+      const botsEl = modal.querySelector('#mp-priv-bots');
+      const maxPlayers = Number(maxEl?.value) || 6;
+      const botsEnabled = Boolean(botsEl?.checked);
+      this.createPrivateRoom({ mode: this.selectedPrivateMode, maxPlayers, botsEnabled });
+    });
+
+    modal.querySelector('#mp-btn-copy-code')?.addEventListener('click', (e) => {
+      this._copyText(this._lastCreatedPrivateCode || this.roomId.toUpperCase(), e.currentTarget, '✅ Kod Kopyalandı!');
+    });
+    modal.querySelector('#mp-btn-copy-invite')?.addEventListener('click', (e) => {
+      this._copyText(this.getInviteUrl(), e.currentTarget, '✅ Link Kopyalandı!');
+    });
+    modal.querySelector('#mp-btn-enter-private')?.addEventListener('click', () => {
+      this.closeLobbyModal();
+    });
+
+    modal.querySelector('#mp-btn-join-private')?.addEventListener('click', () => {
+      this._syncNameFromInput();
+      const codeInput = modal.querySelector('#mp-join-code');
+      const raw = (codeInput?.value || '').trim();
+      if (!raw) {
+        this._setLobbyStatus('⚠️ Lütfen arkadaşından aldığın oda kodunu yaz.', '#fbbf24');
+        return;
+      }
+      this.joinPrivateRoom(raw);
+    });
+
+    // Server settings actions
+    modal.querySelector('#mp-btn-save-server')?.addEventListener('click', () => {
+      const val = modal.querySelector('#mp-custom-server-input')?.value || '';
+      const saved = this.setCustomServerUrl(val);
+      if (saved) {
+        this._setLobbyStatus(`✅ Özel Cloudflare sunucusu kaydedildi: ${saved}`, '#4ade80');
+      } else {
+        this._setLobbyStatus('☁️ Geçerli bir WSS adresi girilmedi — varsayılan Bulut WSS kullanılıyor.', '#fbbf24');
       }
     });
+    modal.querySelector('#mp-btn-reset-server')?.addEventListener('click', () => {
+      this.setCustomServerUrl('');
+      const inp = modal.querySelector('#mp-custom-server-input');
+      if (inp) inp.value = '';
+      this._setLobbyStatus('☁️ Varsayılan Ücretsiz 7/24 Bulut WSS aktif.', '#38bdf8');
+    });
+    modal.querySelector('#mp-btn-clear-bots')?.addEventListener('click', () => {
+      this.clearBots();
+      this._setLobbyStatus('🧹 Tüm AI botlar temizlendi.', '#4ade80');
+    });
+
+    this.updateLobbyUI();
+  }
+
+  _syncNameFromInput() {
+    const inp = document.getElementById('mp-player-name');
+    if (inp && inp.value.trim()) {
+      this.playerName = inp.value.trim().slice(0, 20);
+      this._writeStorage('tguns_v21_player_name', this.playerName);
+    }
+  }
+
+  _setLobbyStatus(text, color = '#cbd5e1') {
+    const el = document.getElementById('mp-status-text');
+    if (el) {
+      el.textContent = text;
+      el.style.color = color;
+    }
+  }
+
+  switchLobbyTab(tab = 'matchmaking') {
+    this.lobbyTab = tab;
+    if (!this.lobbyModalEl) return;
+    this.lobbyModalEl.querySelectorAll('[data-mp-tab]').forEach((b) => {
+      b.classList.toggle('active', b.getAttribute('data-mp-tab') === tab);
+    });
+    this.lobbyModalEl.querySelectorAll('[data-mp-panel]').forEach((p) => {
+      p.classList.toggle('active', p.getAttribute('data-mp-panel') === tab);
+    });
+    if (tab === 'matchmaking') {
+      this.refreshPublicRoomsUI();
+    }
+    this.updateLobbyUI();
+  }
+
+  openLobbyModal(tab = null) {
+    this.ensureLobbyModal();
+    if (!this.lobbyModalEl) return;
+    if (tab) this.switchLobbyTab(tab);
+
+    if (!this.lobbyOpen) {
+      this.lobbyOpen = true;
+      this._wasPointerLockedBeforeLobby = document.pointerLockElement === this.engine?.renderer?.domElement;
+      if (document.pointerLockElement) {
+        try { document.exitPointerLock?.(); } catch (_) {}
+      }
+      if (this.engine) this.engine.is3DPaused = true;
+      this.runtime?.keysDown?.clear();
+      this.engine?.activeKeys?.clear();
+    }
+
+    this.lobbyModalEl.style.display = 'flex';
+    this.updateLobbyUI();
+    if (this.lobbyTab === 'matchmaking') {
+      this.refreshPublicRoomsUI();
+    }
+  }
+
+  closeLobbyModal() {
+    if (!this.lobbyModalEl) return;
+    this.lobbyModalEl.style.display = 'none';
+    if (this.lobbyOpen) {
+      this.lobbyOpen = false;
+      if (this.engine && !this.screen2d?.isOpen && !this.runtime?.gameMenu?.isOpen) {
+        this.engine.is3DPaused = false;
+      }
+      this.runtime?.keysDown?.clear();
+      this.engine?.activeKeys?.clear();
+      if (this._wasPointerLockedBeforeLobby && this.engine?.isPlaying && this.engine?.firstPersonTargetId) {
+        try { this.engine.renderer?.domElement?.requestPointerLock?.(); } catch (_) {}
+      }
+      this._wasPointerLockedBeforeLobby = false;
+    }
+  }
+
+  updateLobbyUI() {
+    if (!this.lobbyModalEl) return;
+    const srvLabel = this.lobbyModalEl.querySelector('#mp-server-active-label');
+    if (srvLabel) srvLabel.textContent = this.activeServerLabel;
+
+    const perf = this.lobbyModalEl.querySelector('#mp-perf-stats');
+    if (perf) {
+      const pingTxt = this.connected && this.lastMeasuredPing > 0 ? `${this.lastMeasuredPing} ms` : '-- ms';
+      perf.textContent = `Ping: ${pingTxt} • Paket Hızı: ${this._packetsRate} pkt/sn • Delta Senk: Açık`;
+    }
+
+    const leaveBtn = this.lobbyModalEl.querySelector('#mp-btn-leave');
+    if (leaveBtn) leaveBtn.style.display = this.connected ? 'inline-flex' : 'none';
+
+    const invWrap = this.lobbyModalEl.querySelector('#mp-active-invite-wrap');
+    if (invWrap) invWrap.style.display = this.connected ? 'flex' : 'none';
+
+    const botsChk = this.lobbyModalEl.querySelector('#mp-global-bots-toggle');
+    if (botsChk) botsChk.checked = this.botsEnabled;
+
+    if (this.connected && !this._isSearchingMatch) {
+      const modeLabel = this.roomMode === 'tdm' ? 'TDM' : 'FFA';
+      const privTag = this.isPublicRoom ? 'Açık' : 'Özel';
+      const displayCode = this.roomCode || this.roomId;
+      this._setLobbyStatus(
+        `✅ Bağlı: ${displayCode} (${privTag} • ${modeLabel}) • ${this.getHumanPlayerCount()}/${this.maxPlayers} Oyuncu • ${this.lastMeasuredPing || 0}ms`,
+        '#4ade80'
+      );
+    } else if (!this._isSearchingMatch) {
+      this._setLobbyStatus('Hazır — Hızlı Eşleşme başlat veya arkadaşınla özel oda kur.', '#cbd5e1');
+    }
+  }
+
+  handleInitialStartup() {
+    if (this._startupHandled) return;
+    this._startupHandled = true;
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const roomParam = (params.get('room') || '').trim();
+      if (roomParam) {
+        const cleanRoom = this.sanitizeRoomCode(roomParam);
+        const isPublic = cleanRoom.startsWith('pub-');
+        const mode = cleanRoom.includes('-tdm-') ? 'tdm' : 'ffa';
+        this.roomCode = roomParam.toUpperCase();
+        this.connect(cleanRoom, this.playerName, {
+          isPublic,
+          mode,
+          maxPlayers: isPublic ? 10 : 16,
+          botsEnabled: false
+        });
+        this.engine?.showToast?.(`🔗 Arkadaş odasına bağlanıldı: ${this.roomCode}`, 3.5);
+        return;
+      }
+    } catch (_) {}
+    this.openLobbyModal('matchmaking');
   }
 
   bindGlobalNetShortcuts() {
     if (typeof window === 'undefined') return;
     window.addEventListener('keydown', (e) => {
+      if (this.lobbyOpen) {
+        if (e.code === 'Escape') {
+          e.preventDefault();
+          this.closeLobbyModal();
+        }
+        return;
+      }
       if (!this.connected || !this.engine?.isPlaying) return;
       const tag = document.activeElement?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
@@ -6515,15 +7137,15 @@
     const tbody = this.scoreboardModalEl.querySelector('#net-sb-tbody');
     if (!tbody) return;
 
-    const roleLabel =
-      this.rtcRole === 'host'
-        ? '👑 P2P Host'
-        : this.rtcRole === 'client'
-        ? '🌐 P2P Client'
-        : '💻 LAN / Tab';
+    const transportLabel = this.transportMode === 'cf-ws'
+      ? '⚡ CF Edge WSS'
+      : this.transportMode === 'cloud-wss'
+      ? '☁️ Bulut WSS'
+      : '💻 Yerel Sekme';
 
+    const displayRoom = this.roomCode || this.roomId;
     if (titleEl) {
-      titleEl.textContent = `🌐 Room: ${this.roomId} (${this.getOnlinePlayerCount()} / ${this.maxPlayers} Players)`;
+      titleEl.textContent = `🌐 Oda: ${displayRoom} (${this.getHumanPlayerCount()}/${this.maxPlayers} Oyuncu${this.getBotCount() ? ` + ${this.getBotCount()} Bot` : ''})`;
     }
 
     const sharedEntries = Array.from(this.sharedVars.entries())
@@ -6533,10 +7155,11 @@
 
     if (metaEl) {
       metaEl.innerHTML = `
-        <span>Role: <strong>${roleLabel}</strong></span>
+        <span>Sunucu: <strong>${transportLabel}</strong></span>
+        <span>Mod: <strong>${this.roomMode === 'tdm' ? 'TDM' : 'FFA'}</strong></span>
         <span>Ping: <strong>${this.lastMeasuredPing} ms</strong></span>
-        <span>Rollback: <strong>${this.rollbackCount}</strong></span>
-        ${sharedEntries ? `<span>Room Variables: ${sharedEntries}</span>` : ''}
+        <span>Hız: <strong>${this._packetsRate} pkt/sn</strong></span>
+        ${sharedEntries ? `<span>Oda Verisi: ${sharedEntries}</span>` : ''}
       `;
     }
 
@@ -6545,7 +7168,7 @@
     const rows = [
       {
         isMe: true,
-        name: `${this.playerName} (You)`,
+        name: `${this.playerName} (Sen)`,
         role: this.isRoomHost() ? '👑' : '🎮',
         team: this.team,
         hp: Math.round(localHp),
@@ -6559,12 +7182,12 @@
       rows.push({
         isMe: false,
         name: peer.name,
-        role: peer.isBot ? '🤖 AI' : '🌐',
+        role: peer.isBot ? '🤖' : '🌐',
         team: peer.team || 'ffa',
         hp: Math.round(peer.hp ?? 100),
         kills: peer.kills || 0,
         score: Math.round(peer.score || (peer.kills || 0) * 25),
-        ping: peer.isBot ? 2 : Math.round(peer.ping || this.lastMeasuredPing)
+        ping: peer.isBot ? 1 : Math.round(peer.ping || this.lastMeasuredPing)
       });
     }
 
@@ -6610,33 +7233,25 @@
       el.style.opacity = '0';
       el.style.transition = 'opacity 0.3s';
       setTimeout(() => el.remove(), 320);
-    }, 4500);
+    }, 4200);
   }
 
   appendChatLine(senderName, text, color = '#38bdf8') {
     this.ensureMultiplayerHUD();
-    const targets = [this.chatMessagesEl, document.querySelector('#online-room-modal #net-chat-messages')].filter(Boolean);
-    for (const targetEl of targets) {
-      const line = document.createElement('div');
-      line.className = 'net-chat-line';
-      line.style.padding = '3px 6px';
-      line.style.fontSize = '11.5px';
-      line.innerHTML = `<strong style="color:${color}">${this.escapeHtml(senderName)}:</strong> ${this.escapeHtml(text)}`;
-      targetEl.appendChild(line);
-      while (targetEl.children.length > 25) {
-        targetEl.firstElementChild?.remove();
-      }
-      targetEl.scrollTop = targetEl.scrollHeight;
+    if (!this.chatMessagesEl) return;
+    const line = document.createElement('div');
+    line.className = 'net-chat-line';
+    line.innerHTML = `<strong style="color:${color}">${this.escapeHtml(senderName)}:</strong> ${this.escapeHtml(text)}`;
+    this.chatMessagesEl.appendChild(line);
+    while (this.chatMessagesEl.children.length > 22) {
+      this.chatMessagesEl.firstElementChild?.remove();
     }
+    this.chatMessagesEl.scrollTop = this.chatMessagesEl.scrollHeight;
   }
 
   sendChatMessage(text, isEmote = false) {
     const clean = String(text || '').trim().slice(0, 120);
     if (!clean) return;
-    if (!this.connected) {
-      this.connect(this.roomId || 'arena_1', this.playerName);
-    }
-
     const tm = this.getTeamMeta(this.team);
     this.localChatBubbleText = clean;
     this.localChatExpireAt = performance.now() + 3800;
@@ -6648,15 +7263,17 @@
     this.appendChatLine(this.playerName, clean, tm.color);
     this.runtime?.playTone(isEmote ? 660 : 520, 0.08);
 
-    this.sendRawPacket({
-      type: 'chat',
-      peerId: this.clientId,
-      name: this.playerName,
-      team: this.team,
-      color: tm.color,
-      text: clean,
-      isEmote
-    });
+    if (this.connected) {
+      this.sendRawPacket({
+        type: 'chat',
+        peerId: this.clientId,
+        name: this.playerName,
+        team: this.team,
+        color: tm.color,
+        text: clean,
+        isEmote
+      });
+    }
   }
 
   setTeam(team = 'ffa') {
@@ -6698,28 +7315,247 @@
     return this.sharedVars.has(k) ? this.sharedVars.get(k) : 0;
   }
 
-  connect(roomId = 'arena_1', playerName = '', options = {}) {
+  // ==========================================
+  // MATCHMAKING & PRIVATE FRIEND ROOMS
+  // ==========================================
+  async fetchPublicRooms(timeoutMs = 900) {
+    if (this.customServerUrl) {
+      try {
+        const res = await fetch(`${this._getServerHttpBase()}/api/rooms`, { method: 'GET' });
+        if (res.ok) {
+          const data = await res.json();
+          return Array.isArray(data.rooms) ? data.rooms : [];
+        }
+      } catch (_) {}
+      return [];
+    }
+
+    const ok = await this._ensureMqttConnected(5500);
+    if (!ok || !this.mqttClient) return [];
+
+    const lobbyWildcard = `${this.TOPIC_PREFIX}/lobby/rooms/+`;
+    if (!this._lobbySubscribed) {
+      this._lobbySubscribed = true;
+      try {
+        this.mqttClient.subscribe(lobbyWildcard, { qos: 0 });
+      } catch (_) {}
+    }
+
+    await new Promise((r) => setTimeout(r, timeoutMs));
+
+    const now = Date.now();
+    const list = [];
+    for (const [rid, info] of this._publicRoomsCache.entries()) {
+      if (!info || now - (info.ts || 0) > 15000 || (info.players || 0) <= 0) {
+        this._publicRoomsCache.delete(rid);
+        continue;
+      }
+      list.push(info);
+    }
+    list.sort((a, b) => (b.players - a.players) || (b.ts - a.ts));
+    return list;
+  }
+
+  async refreshPublicRoomsUI() {
+    const listEl = document.getElementById('mp-public-rooms-list');
+    if (listEl) listEl.innerHTML = '<div class="mp-hint">🔄 Açık odalar taranıyor...</div>';
+    const rooms = await this.fetchPublicRooms(800);
+    if (!listEl) return;
+    if (!rooms.length) {
+      listEl.innerHTML = '<div class="mp-hint">Şu an açık oda yok — <b>Hızlı Eşleşme Başlat</b> ile ilk odayı sen açabilirsin!</div>';
+      return;
+    }
+    listEl.innerHTML = rooms
+      .map((r) => {
+        const modeTxt = r.mode === 'tdm' ? '🔴🔵 TDM' : '⚡ FFA';
+        const full = (r.players || 0) >= (r.maxPlayers || 10);
+        return `
+          <div class="mp-room-item">
+            <div>
+              <strong>${this.escapeHtml(r.roomId)}</strong>
+              <span style="color:#94a3b8; margin-left:6px; font-size:11px;">${modeTxt} • ${r.players}/${r.maxPlayers} Oyuncu</span>
+            </div>
+            <button type="button" class="mp-btn ${full ? 'mp-btn-dark' : 'mp-btn-blue'}" data-join-pub="${this.escapeHtml(r.roomId)}" data-join-mode="${this.escapeHtml(r.mode || 'ffa')}" ${full ? 'disabled' : ''} style="padding:5px 10px; font-size:11px;">
+              ${full ? 'Dolu' : 'Katıl'}
+            </button>
+          </div>
+        `;
+      })
+      .join('');
+
+    listEl.querySelectorAll('[data-join-pub]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const rid = btn.getAttribute('data-join-pub');
+        const mode = btn.getAttribute('data-join-mode') || 'ffa';
+        this._syncNameFromInput();
+        this.connect(rid, this.playerName, { isPublic: true, mode, maxPlayers: 10 });
+        this.closeLobbyModal();
+      });
+    });
+  }
+
+  async startMatchmaking(mode = 'ffa') {
+    if (this._isSearchingMatch) return;
+    this._isSearchingMatch = true;
+    const btn = document.getElementById('mp-btn-matchmake');
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = '⏳ Eşleşme aranıyor...';
+    }
+    const cleanMode = mode === 'tdm' ? 'tdm' : 'ffa';
+    this._setLobbyStatus(`🔍 ${cleanMode === 'tdm' ? 'Takım Savaşı' : 'Herkes Tek'} için en uygun oda aranıyor...`, '#38bdf8');
+
+    let targetRoom = '';
+    let targetMax = 10;
+
+    try {
+      if (this.customServerUrl) {
+        const res = await fetch(`${this._getServerHttpBase()}/api/matchmake`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ mode: cleanMode, maxPlayers: 10 })
+        });
+        if (res.ok) {
+          const data = await res.json();
+          if (data.roomId) {
+            targetRoom = data.roomId;
+            targetMax = Number(data.maxPlayers) || 10;
+          }
+        }
+      }
+
+      if (!targetRoom) {
+        const rooms = await this.fetchPublicRooms(850);
+        const match = rooms.find(
+          (r) => (r.mode || 'ffa') === cleanMode && (r.players || 0) < (r.maxPlayers || 10)
+        );
+        if (match) {
+          targetRoom = match.roomId;
+          targetMax = Number(match.maxPlayers) || 10;
+        } else {
+          targetRoom = `pub-${cleanMode}-${this._generateShortCode(4).toLowerCase()}`;
+          targetMax = 10;
+        }
+      }
+
+      this.roomCode = '';
+      this.connect(targetRoom, this.playerName, {
+        isPublic: true,
+        mode: cleanMode,
+        maxPlayers: targetMax
+      });
+      this.engine?.showToast?.(`⚡ Maça bağlanıldı: ${targetRoom}`, 3);
+      this.closeLobbyModal();
+    } catch (_) {
+      this._setLobbyStatus('⚠️ Eşleşme sırasında hata oluştu, tekrar dene.', '#f87171');
+    } finally {
+      this._isSearchingMatch = false;
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = '⚡ HIZLI EŞLEŞME BAŞLAT';
+      }
+      this.updateLobbyUI();
+    }
+  }
+
+  async createPrivateRoom(opts = {}) {
+    const mode = opts.mode === 'tdm' ? 'tdm' : 'ffa';
+    const maxPlayers = Math.max(2, Math.min(16, Math.round(Number(opts.maxPlayers) || 6)));
+    const botsEnabled = Boolean(opts.botsEnabled);
+
+    let code = `TG-${this._generateShortCode(4)}`;
+    let roomId = code.toLowerCase();
+
+    if (this.customServerUrl) {
+      try {
+        const res = await fetch(`${this._getServerHttpBase()}/api/rooms/private`, { method: 'POST' });
+        if (res.ok) {
+          const data = await res.json();
+          if (data.code && data.roomId) {
+            code = data.code;
+            roomId = data.roomId;
+          }
+        }
+      } catch (_) {}
+    }
+
+    this._lastCreatedPrivateCode = code;
+    this.roomCode = code;
+    this.botsEnabled = botsEnabled;
+    if (!botsEnabled) this.clearBots();
+
+    this.connect(roomId, this.playerName, {
+      isPublic: false,
+      mode,
+      maxPlayers,
+      botsEnabled
+    });
+
+    const box = document.getElementById('mp-private-created-box');
+    const codeText = document.getElementById('mp-created-code');
+    if (box) box.style.display = 'flex';
+    if (codeText) codeText.textContent = code;
+    this.engine?.showToast?.(`👥 Özel oda oluşturuldu: ${code}`, 3);
+    return { code, roomId, inviteUrl: this.getInviteUrl(roomId) };
+  }
+
+  joinPrivateRoom(rawCode) {
+    const cleaned = this.sanitizeRoomCode(rawCode);
+    if (!cleaned) return;
+    this.roomCode = String(rawCode).trim().toUpperCase();
+    this.connect(cleaned, this.playerName, {
+      isPublic: false,
+      mode: cleaned.includes('-tdm-') ? 'tdm' : 'ffa',
+      maxPlayers: 16
+    });
+    this.engine?.showToast?.(`🚀 Odaya katılındı: ${this.roomCode}`, 3);
+    this.closeLobbyModal();
+  }
+
+  // ==========================================
+  // CORE CONNECT / DISCONNECT
+  // ==========================================
+  connect(roomId = 'pub-ffa-main', playerName = '', options = {}) {
     this.disconnect(false);
     this.ensureMultiplayerHUD();
+    this._manualDisconnect = false;
 
-    this.roomId = String(roomId || 'arena_1').trim();
+    this.roomId = this.sanitizeRoomCode(roomId);
     if (playerName && String(playerName).trim()) {
-      this.playerName = String(playerName).trim();
+      this.playerName = String(playerName).trim().slice(0, 20);
+      this._writeStorage('tguns_v21_player_name', this.playerName);
     }
+    this.roomMode = options.mode === 'tdm' ? 'tdm' : (this.roomId.includes('-tdm-') ? 'tdm' : 'ffa');
+    this.isPublicRoom = typeof options.isPublic === 'boolean'
+      ? options.isPublic
+      : this.roomId.startsWith('pub-');
+
+    if (options.botsEnabled !== undefined) {
+      this.botsEnabled = Boolean(options.botsEnabled);
+      if (!this.botsEnabled) this.clearBots();
+    }
+
     if (options.team) {
       this.team = options.team;
+    } else if (this.roomMode === 'tdm') {
+      this.team = Math.random() < 0.5 ? 'red' : 'blue';
+    } else {
+      this.team = 'ffa';
     }
+
     if (options.avatarColor) {
       this.avatarColor = options.avatarColor;
     }
     if (options.maxPlayers !== undefined && options.maxPlayers !== null) {
-      this.maxPlayers = Math.max(1, Math.min(64, Math.round(Number(options.maxPlayers) || 16)));
+      this.maxPlayers = Math.max(2, Math.min(16, Math.round(Number(options.maxPlayers) || 10)));
     }
 
     this.autoReconnectRoom = {
       roomId: this.roomId,
       playerName: this.playerName,
       team: this.team,
+      mode: this.roomMode,
+      isPublic: this.isPublicRoom,
       avatarColor: this.avatarColor,
       maxPlayers: this.maxPlayers
     };
@@ -6730,6 +7566,8 @@
     this.rollbackCount = 0;
     this.historyBuffer = [];
     this.reconcileOffset.set(0, 0, 0);
+    this._lastSentState = null;
+    this._lastSentStateAt = 0;
 
     const localObj = this.getLocalPlayerEntry();
     if (localObj) {
@@ -6742,243 +7580,389 @@
       }
     }
 
-    // Ensure HUD health bar is visible for multiplayer PVP
     if (this.runtime && this.runtime.health === null) {
       this.runtime.health = 100;
       this.runtime.renderHud();
     }
 
-    // 1. Open BroadcastChannel for instant local multi-tab replication
+    // 1. Instant 0ms local same-browser multi-tab sync
     if (typeof BroadcastChannel !== 'undefined') {
-      this.channel = new BroadcastChannel('scratch3d_net_' + this.roomId);
-      this.channel.onmessage = (ev) => this.handleIncomingPacket(ev.data, 'local');
+      this.channel = new BroadcastChannel('tguns_v21_net_' + this.roomId);
+      this.channel.onmessage = (ev) => this.handleIncomingPacket(ev.data);
     }
 
-    // 2. Initialize WebRTC P2P Internet Room connection via PeerJS
-    this.initWebRTCRoom(this.roomId);
+    // 2. Connect to dedicated Cloudflare Workers WSS or built-in Free 7/24 Cloud WSS
+    if (this.customServerUrl) {
+      this.transportMode = 'cf-ws';
+      this.activeServerLabel = '⚡ Cloudflare Workers Edge WSS';
+      this._connectCloudflareWS();
+    } else {
+      this.transportMode = 'cloud-wss';
+      this.activeServerLabel = '☁️ Ücretsiz 7/24 Bulut WSS';
+      this._connectCloudMqttRoom();
+    }
 
-    // Announce join immediately
+    this.addKillFeedItem(`🟢 "${this.roomCode || this.roomId}" odasına bağlanılıyor...`, '#22c55e');
+
+    // 18Hz adaptive replication loop (drops to 2Hz when idle)
+    this.syncInterval = setInterval(() => this.networkTick(), 55);
+
+    // 3s O(1) true RTT ping loop
+    this.pingInterval = setInterval(() => {
+      if (!this.connected) return;
+      this._sendPing();
+      if (this.scoreboardOpen) this.renderScoreboard();
+      if (this.lobbyOpen) this.updateLobbyUI();
+    }, 3000);
+
+    this.updateNetworkStatusUI();
+    this.updateLobbyUI();
+    this.runtime?.renderHud();
+  }
+
+  // ==========================================
+  // TRANSPORT A: CLOUDFLARE WORKERS DURABLE OBJECTS WSS
+  // ==========================================
+  _connectCloudflareWS() {
+    this._cleanupCFWS();
+    this.rtcRole = 'connecting';
+    this.updateNetworkStatusUI();
+
+    const localObj = this.getLocalPlayerEntry();
+    const qs = new URLSearchParams({
+      room: this.roomId,
+      mode: this.roomMode,
+      public: this.isPublicRoom ? '1' : '0',
+      max: String(this.maxPlayers),
+      peerId: this.clientId,
+      name: this.playerName,
+      team: this.team,
+      color: localObj?.color || '#38bdf8'
+    });
+    const url = `${this.customServerUrl}/ws?${qs.toString()}`;
+
+    try {
+      const ws = new WebSocket(url);
+      this.ws = ws;
+
+      ws.onopen = () => {
+        if (this.ws !== ws) return;
+        this.wsReconnectAttempts = 0;
+        this.rtcRole = this.isRoomHost() ? 'host' : 'client';
+        this.updateNetworkStatusUI();
+        this.updateLobbyUI();
+        this._sendPing();
+      };
+
+      ws.onmessage = (ev) => {
+        if (typeof ev.data !== 'string') return;
+        let pkt;
+        try { pkt = JSON.parse(ev.data); } catch (_) { return; }
+        if (pkt.t === 'welcome') {
+          if (pkt.team && pkt.team !== this.team) {
+            this.team = pkt.team;
+            const lo = this.getLocalPlayerEntry();
+            if (lo && this.team !== 'ffa') {
+              lo.color = this.getTeamMeta(this.team).color;
+              this.engine.applyMaterialProps(lo);
+            }
+          }
+          if (pkt.maxPlayers) this.maxPlayers = pkt.maxPlayers;
+          if (Array.isArray(pkt.players)) {
+            for (const p of pkt.players) {
+              if (p.id && p.id !== this.clientId) {
+                this.ensureRemotePeer(p.id, p.n, p.c, p.tm);
+              }
+            }
+          }
+          if (Array.isArray(pkt.sharedVars)) {
+            for (const [k, v] of pkt.sharedVars) {
+              this.sharedVars.set(k, v);
+              this.runtime?.hudVars?.set(`🌐 ${k}`, v);
+            }
+            this.runtime?.renderHud();
+          }
+          this.updateNetworkStatusUI();
+          return;
+        }
+        if (pkt.t === 'pong' && typeof pkt.t0 === 'number') {
+          const rtt = Math.max(1, Math.round(performance.now() - pkt.t0));
+          this.realRttMs = this.realRttMs ? (this.realRttMs * 0.65 + rtt * 0.35) : rtt;
+          this.lastMeasuredPing = Math.round(this.realRttMs);
+          this.updateNetworkStatusUI();
+          return;
+        }
+        this.handleIncomingPacket(pkt);
+      };
+
+      ws.onclose = () => {
+        if (this.ws === ws) this.ws = null;
+        if (!this._manualDisconnect && this.connected) {
+          this.rtcRole = 'connecting';
+          this.updateNetworkStatusUI();
+          const delay = Math.min(8000, 1000 * Math.pow(1.6, this.wsReconnectAttempts++));
+          this.wsReconnectTimer = setTimeout(() => {
+            if (!this._manualDisconnect && this.connected && this.customServerUrl) {
+              this._connectCloudflareWS();
+            }
+          }, delay);
+        }
+      };
+
+      ws.onerror = () => {
+        this.rtcRole = 'local-only';
+        this.updateNetworkStatusUI();
+      };
+    } catch (_) {
+      this.rtcRole = 'local-only';
+      this.updateNetworkStatusUI();
+    }
+  }
+
+  _cleanupCFWS() {
+    if (this.wsReconnectTimer) {
+      clearTimeout(this.wsReconnectTimer);
+      this.wsReconnectTimer = null;
+    }
+    if (this.ws) {
+      try { this.ws.onclose = null; this.ws.close(); } catch (_) {}
+      this.ws = null;
+    }
+  }
+
+  // ==========================================
+  // TRANSPORT B: BUILT-IN FREE 7/24 CLOUD WSS (EMQX + HIVEMQ FAILOVER)
+  // ==========================================
+  async _ensureMqttConnected(timeoutMs = 6000) {
+    if (this.mqttClient && this.mqttConnected) return true;
+    if (typeof window.mqtt === 'undefined') return false;
+    if (this._mqttConnectingPromise) return this._mqttConnectingPromise;
+
+    this._mqttConnectingPromise = new Promise((resolve) => {
+      let settled = false;
+      const tryBroker = (index) => {
+        if (settled) return;
+        if (index >= this.CLOUD_BROKERS.length) {
+          settled = true;
+          this._mqttConnectingPromise = null;
+          resolve(false);
+          return;
+        }
+        this.activeBrokerIndex = index;
+        const url = this.CLOUD_BROKERS[index];
+        if (this.mqttClient) {
+          try { this.mqttClient.end(true); } catch (_) {}
+          this.mqttClient = null;
+          this._lobbySubscribed = false;
+          this._subscribedRoomTopics = [];
+          this._subscribedPingTopic = null;
+        }
+
+        let attemptDone = false;
+        const timer = setTimeout(() => {
+          if (attemptDone || settled) return;
+          attemptDone = true;
+          tryBroker(index + 1);
+        }, Math.min(4500, timeoutMs));
+
+        try {
+          const client = window.mqtt.connect(url, {
+            clientId: `tguns_${this.clientId}_${Math.random().toString(36).slice(2, 5)}`,
+            clean: true,
+            keepalive: 30,
+            reconnectPeriod: 3000,
+            connectTimeout: 4500
+          });
+          this.mqttClient = client;
+          this.mqttBrokerUrl = url;
+
+          client.on('connect', () => {
+            this.mqttConnected = true;
+            if (!attemptDone && !settled) {
+              attemptDone = true;
+              settled = true;
+              clearTimeout(timer);
+              this._mqttConnectingPromise = null;
+              resolve(true);
+            }
+          });
+
+          client.on('message', (topic, payload) => {
+            this._handleMqttMessage(topic, payload);
+          });
+
+          client.on('error', () => {
+            if (!attemptDone && !settled) {
+              attemptDone = true;
+              clearTimeout(timer);
+              tryBroker(index + 1);
+            }
+          });
+
+          client.on('close', () => {
+            this.mqttConnected = false;
+          });
+        } catch (_) {
+          if (!attemptDone && !settled) {
+            attemptDone = true;
+            clearTimeout(timer);
+            tryBroker(index + 1);
+          }
+        }
+      };
+
+      tryBroker(this.activeBrokerIndex);
+    });
+
+    return this._mqttConnectingPromise;
+  }
+
+  _handleMqttMessage(topic, payload) {
+    let raw = '';
+    try {
+      raw = typeof payload === 'string' ? payload : payload.toString();
+    } catch (_) { return; }
+
+    // Lobby public room card
+    const lobbyPrefix = `${this.TOPIC_PREFIX}/lobby/rooms/`;
+    if (topic.startsWith(lobbyPrefix)) {
+      const rid = topic.slice(lobbyPrefix.length);
+      if (!raw) {
+        this._publicRoomsCache.delete(rid);
+        return;
+      }
+      try {
+        const info = JSON.parse(raw);
+        if (info && info.roomId) {
+          this._publicRoomsCache.set(info.roomId, info);
+        }
+      } catch (_) {}
+      return;
+    }
+
+    if (!raw) return;
+    let pkt;
+    try { pkt = JSON.parse(raw); } catch (_) { return; }
+
+    // O(1) self-echo RTT ping
+    if (topic === `${this.TOPIC_PREFIX}/ping/${this.clientId}`) {
+      if (pkt && typeof pkt.t0 === 'number') {
+        const rtt = Math.max(1, Math.round(performance.now() - pkt.t0));
+        this.realRttMs = this.realRttMs ? (this.realRttMs * 0.65 + rtt * 0.35) : rtt;
+        this.lastMeasuredPing = Math.round(this.realRttMs);
+        this.updateNetworkStatusUI();
+      }
+      return;
+    }
+
+    this.handleIncomingPacket(pkt);
+  }
+
+  async _connectCloudMqttRoom() {
+    this.rtcRole = 'connecting';
+    this.updateNetworkStatusUI();
+
+    const ok = await this._ensureMqttConnected(6500);
+    if (!this.connected || this._manualDisconnect) return;
+    if (!ok || !this.mqttClient) {
+      this.rtcRole = 'local-only';
+      this.addKillFeedItem('⚠️ Bulut sunucusuna ulaşılamadı — yerel sekme modu.', '#fbbf24');
+      this.updateNetworkStatusUI();
+      return;
+    }
+
+    this._unsubscribeRoomTopics();
+
+    const stateTopic = `${this.TOPIC_PREFIX}/room/${this.roomId}/s`;
+    const eventTopic = `${this.TOPIC_PREFIX}/room/${this.roomId}/e`;
+    const pingTopic = `${this.TOPIC_PREFIX}/ping/${this.clientId}`;
+
+    this._subscribedRoomTopics = [stateTopic, eventTopic];
+    this._subscribedPingTopic = pingTopic;
+    try {
+      this.mqttClient.subscribe([stateTopic, eventTopic, pingTopic], { qos: 0 });
+    } catch (_) {}
+
+    this.rtcRole = this.isRoomHost() ? 'host' : 'client';
+    this.updateNetworkStatusUI();
+    this.updateLobbyUI();
+
+    const localObj = this.getLocalPlayerEntry();
     this.sendRawPacket({
       type: 'join',
       peerId: this.clientId,
       name: this.playerName,
       team: this.team,
-      color: localObj?.color || '#38bdf8',
-      time: performance.now()
+      color: localObj?.color || '#38bdf8'
     });
+    this._sendPing();
 
-    this.addKillFeedItem(`🟢 Connected to room "${this.roomId}"!`, '#22c55e');
-
-    // Start 20Hz replication & authoritative reconciliation loop
-    this.syncInterval = setInterval(() => this.networkTick(), 50);
-
-    // Start 1Hz real RTT Ping measurement loop
-    this.pingInterval = setInterval(() => {
-      if (!this.connected) return;
-      this.sendRawPacket({
-        type: 'ping_req',
-        peerId: this.clientId,
-        t0: performance.now()
-      });
-      if (this.scoreboardOpen) this.renderScoreboard();
-    }, 1000);
-
-    this.updateNetworkStatusUI();
-    this.runtime?.renderHud();
+    // Publish retained room card only if public room & we are coordinator
+    this._publishPublicRoomHeartbeat();
+    if (this.heartbeatInterval) clearInterval(this.heartbeatInterval);
+    this.heartbeatInterval = setInterval(() => {
+      if (!this.connected || !this.isPublicRoom) return;
+      this._publishPublicRoomHeartbeat();
+    }, 4000);
   }
 
-  // Zero-Setup Internet Room Code via PeerJS WebRTC + Automatic Host Migration
-  initWebRTCRoom(roomId) {
-    if (typeof window.Peer === 'undefined') {
-      this.rtcRole = 'local-only';
-      this.updateNetworkStatusUI();
+  _publishPublicRoomHeartbeat() {
+    if (!this.isPublicRoom || !this.mqttClient || !this.mqttConnected) return;
+    if (!this.isRoomHost()) return;
+    const topic = `${this.TOPIC_PREFIX}/lobby/rooms/${this.roomId}`;
+    const card = JSON.stringify({
+      roomId: this.roomId,
+      mode: this.roomMode,
+      players: this.getHumanPlayerCount(),
+      maxPlayers: this.maxPlayers,
+      ts: Date.now(),
+      host: this.clientId
+    });
+    try {
+      this.mqttClient.publish(topic, card, { qos: 0, retain: true });
+    } catch (_) {}
+  }
+
+  _clearPublicRoomHeartbeatIfLast() {
+    if (!this.isPublicRoom || !this.mqttClient || !this.mqttConnected) return;
+    if (this.getHumanPeerIds().length === 0) {
+      const topic = `${this.TOPIC_PREFIX}/lobby/rooms/${this.roomId}`;
+      try {
+        this.mqttClient.publish(topic, '', { qos: 0, retain: true });
+      } catch (_) {}
+    }
+  }
+
+  _unsubscribeRoomTopics() {
+    if (!this.mqttClient) return;
+    const topics = [...this._subscribedRoomTopics];
+    if (this._subscribedPingTopic) topics.push(this._subscribedPingTopic);
+    if (topics.length) {
+      try { this.mqttClient.unsubscribe(topics); } catch (_) {}
+    }
+    this._subscribedRoomTopics = [];
+    this._subscribedPingTopic = null;
+  }
+
+  _sendPing() {
+    const payload = { t: 'ping', peerId: this.clientId, t0: performance.now() };
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      try { this.ws.send(JSON.stringify(payload)); } catch (_) {}
       return;
     }
-
-    this.cleanupWebRTC();
-    this.rtcRole = 'connecting';
-    this.updateNetworkStatusUI();
-
-    const cleanCode = this.sanitizeRoomCode(roomId);
-    const hostPeerId = `scratch3d-net-room-${cleanCode}`;
-
-    try {
-      const hostCandidate = new window.Peer(hostPeerId, { debug: 0 });
-      this.rtcPeer = hostCandidate;
-
-      hostCandidate.on('open', () => {
-        if (this.rtcPeer !== hostCandidate) return;
-        const wasMigrating = this.remotePeers.size > 0;
-        this.rtcRole = 'host';
-        this.updateNetworkStatusUI();
-        if (wasMigrating) {
-          this.addKillFeedItem(`👑 You are now the Room Host!`, '#facc15');
-        }
-      });
-
-      hostCandidate.on('connection', (conn) => {
-        this.setupHostClientConnection(conn);
-      });
-
-      hostCandidate.on('error', (err) => {
-        if (err && err.type === 'unavailable-id') {
-          try { hostCandidate.destroy(); } catch (e) {}
-          this.connectAsWebRTCClient(hostPeerId);
-        } else {
-          this.rtcRole = 'local-only';
-          this.updateNetworkStatusUI();
-        }
-      });
-    } catch (e) {
-      this.rtcRole = 'local-only';
-      this.updateNetworkStatusUI();
+    if (this.mqttClient && this.mqttConnected) {
+      try {
+        this.mqttClient.publish(
+          `${this.TOPIC_PREFIX}/ping/${this.clientId}`,
+          JSON.stringify(payload),
+          { qos: 0 }
+        );
+      } catch (_) {}
     }
-  }
-
-  scheduleHostMigration() {
-    if (!this.connected || this.hostMigrationTimer) return;
-    const jitter = 350 + Math.floor(Math.random() * 550);
-    this.hostMigrationTimer = setTimeout(() => {
-      this.hostMigrationTimer = null;
-      if (!this.connected) return;
-      this.initWebRTCRoom(this.roomId);
-    }, jitter);
-  }
-
-  connectAsWebRTCClient(hostPeerId) {
-    try {
-      const clientPeer = new window.Peer({ debug: 0 });
-      this.rtcPeer = clientPeer;
-
-      clientPeer.on('open', () => {
-        if (this.rtcPeer !== clientPeer) return;
-        const conn = clientPeer.connect(hostPeerId, { reliable: true });
-        this.rtcHostConn = conn;
-
-        conn.on('open', () => {
-          this.rtcRole = 'client';
-          this.updateNetworkStatusUI();
-          const localObj = this.getLocalPlayerEntry();
-          conn.send({
-            type: 'join',
-            peerId: this.clientId,
-            name: this.playerName,
-            team: this.team,
-            color: localObj?.color || '#38bdf8',
-            time: performance.now()
-          });
-        });
-
-        conn.on('data', (pkt) => {
-          this.handleIncomingPacket(pkt, 'webrtc-host');
-        });
-
-        conn.on('close', () => {
-          this.rtcHostConn = null;
-          if (this.connected) {
-            this.rtcRole = 'connecting';
-            this.updateNetworkStatusUI();
-            this.scheduleHostMigration();
-          }
-        });
-      });
-
-      clientPeer.on('error', () => {
-        this.rtcRole = 'local-only';
-        this.updateNetworkStatusUI();
-        if (this.connected) {
-          this.scheduleHostMigration();
-        }
-      });
-    } catch (e) {
-      this.rtcRole = 'local-only';
-      this.updateNetworkStatusUI();
-    }
-  }
-
-  setupHostClientConnection(conn) {
-    conn.on('open', () => {
-      if (this.getOnlinePlayerCount() >= this.maxPlayers) {
-        try {
-          conn.send({
-            type: 'room_full',
-            maxPlayers: this.maxPlayers,
-            roomId: this.roomId
-          });
-        } catch (e) {}
-        setTimeout(() => {
-          try { conn.close(); } catch (e) {}
-        }, 120);
-        return;
-      }
-      this.rtcClientConns.set(conn.peer, conn);
-      this.updateNetworkStatusUI();
-
-      // Send Host's join info + room capacity + full room sync (shared vars & placed blocks) to late-joining friend
-      const localObj = this.getLocalPlayerEntry();
-      conn.send({
-        type: 'join',
-        peerId: this.clientId,
-        name: this.playerName,
-        team: this.team,
-        color: localObj?.color || '#38bdf8',
-        time: performance.now()
-      });
-
-      conn.send({
-        type: 'room_config',
-        peerId: this.clientId,
-        maxPlayers: this.maxPlayers
-      });
-
-      conn.send({
-        type: 'welcome_sync',
-        peerId: this.clientId,
-        sharedVars: Array.from(this.sharedVars.entries()),
-        placedBlocks: this.placedWorldBlocks.slice(-80)
-      });
-    });
-
-    conn.on('data', (pkt) => {
-      this.handleIncomingPacket(pkt, conn.peer);
-
-      // Relay packet to all other connected WebRTC clients in the room
-      for (const [otherPeerId, otherConn] of this.rtcClientConns.entries()) {
-        if (otherPeerId !== conn.peer && otherConn.open) {
-          try {
-            otherConn.send(pkt);
-          } catch (e) {}
-        }
-      }
-    });
-
-    conn.on('close', () => {
-      this.rtcClientConns.delete(conn.peer);
-      this.updateNetworkStatusUI();
-    });
-  }
-
-  cleanupWebRTC() {
-    if (this.hostMigrationTimer) {
-      clearTimeout(this.hostMigrationTimer);
-      this.hostMigrationTimer = null;
-    }
-    if (this.rtcHostConn) {
-      try { this.rtcHostConn.close(); } catch (e) {}
-      this.rtcHostConn = null;
-    }
-    for (const conn of this.rtcClientConns.values()) {
-      try { conn.close(); } catch (e) {}
-    }
-    this.rtcClientConns.clear();
-    if (this.rtcPeer) {
-      try { this.rtcPeer.destroy(); } catch (e) {}
-      this.rtcPeer = null;
-    }
-    this.rtcRole = 'offline';
   }
 
   disconnect(clearAutoRoom = true) {
+    this._manualDisconnect = true;
     if (clearAutoRoom) {
       this.autoReconnectRoom = null;
     }
@@ -6988,6 +7972,11 @@
         peerId: this.clientId,
         name: this.playerName
       });
+      this._clearPublicRoomHeartbeatIfLast();
+    }
+    if (this.heartbeatInterval) {
+      clearInterval(this.heartbeatInterval);
+      this.heartbeatInterval = null;
     }
     if (this.syncInterval) {
       clearInterval(this.syncInterval);
@@ -6998,15 +7987,19 @@
       this.pingInterval = null;
     }
     if (this.channel) {
-      this.channel.close();
+      try { this.channel.close(); } catch (_) {}
       this.channel = null;
     }
-    this.cleanupWebRTC();
+    this._cleanupCFWS();
+    this._unsubscribeRoomTopics();
+
     this.connected = false;
+    this.rtcRole = 'offline';
     this.scoreboardOpen = false;
     if (this.scoreboardModalEl) this.scoreboardModalEl.style.display = 'none';
     this.clearRemotePeers();
     this.updateNetworkStatusUI();
+    this.updateLobbyUI();
   }
 
   resetSession() {
@@ -7017,6 +8010,7 @@
     this.sharedVars.clear();
     this.placedWorldBlocks = [];
     this.processedHitIds.clear();
+    this._solidCacheDirty = true;
     this.onJoinHandlers = [];
     this.onLeaveHandlers = [];
     this.onNetEventHandlers = [];
@@ -7041,7 +8035,7 @@
     return Array.from(this.engine.objects.values())[0] || null;
   }
 
-  // Record local player input/state every frame + PVP projectile collision check + 60 FPS peer interpolation
+  // Frame tick: projectile checks + 60 FPS peer interpolation + bot AI stepping
   recordPredictedStep(dt) {
     if ((!this.connected && this.remotePeers.size === 0) || !this.engine.isPlaying) {
       if (this.hudRoot) this.hudRoot.style.display = 'none';
@@ -7051,215 +8045,125 @@
       this.hudRoot.style.display = 'block';
     }
 
-    // Step AI bots in singleplayer / local practice when syncInterval is not active
     if (!this.syncInterval && this.remotePeers.size > 0) {
       this.stepSimulatedBots();
     }
 
-    const localObj = this.getLocalPlayerEntry();
-    if (!localObj) return;
-
     this.currentSeq++;
-    const snapshot = {
-      seq: this.currentSeq,
-      dt,
-      time: performance.now(),
-      pos: localObj.mesh.position.clone(),
-      rotY: localObj.mesh.rotation.y,
-      headYaw: localObj.headYaw || 0,
-      headPitch: this.engine.fpPitch || 0
-    };
-
-    this.historyBuffer.push(snapshot);
-    if (this.historyBuffer.length > this.maxHistorySize) {
-      this.historyBuffer.shift();
-    }
-
-    if (this.reconcileOffset.lengthSq() > 0.0001) {
-      const decay = Math.max(0, 1 - 12 * dt);
-      this.reconcileOffset.multiplyScalar(decay);
-    }
-
-    // Check PVP projectile hits against remote peers & bots
     this.checkProjectileHitsOnPeers();
-
-    // Interpolate all remote player avatars at 60 FPS
     this.interpolateRemotePeers(dt);
   }
 
-  // 20Hz Network Replication & Server Reconciliation Tick
+  // 18Hz Adaptive Delta Replication (drops to 2Hz when stationary)
   networkTick() {
     if (!this.connected || !this.engine.isPlaying) return;
     const localObj = this.getLocalPlayerEntry();
     if (!localObj) return;
 
-    const latest = this.historyBuffer[this.historyBuffer.length - 1] || {
-      seq: this.currentSeq,
-      time: performance.now(),
-      pos: localObj.mesh.position.clone(),
-      rotY: localObj.mesh.rotation.y,
-      headYaw: localObj.headYaw || 0,
-      headPitch: this.engine.fpPitch || 0
-    };
+    const now = performance.now();
+    if (now - this._rateWindowStart >= 1000) {
+      this._packetsRate = this._packetsSentLastSec;
+      this._packetsSentLastSec = 0;
+      this._rateWindowStart = now;
+    }
 
-    const localHp = this.runtime?.health !== null && this.runtime?.health !== undefined ? this.runtime.health : 100;
-    const localScore = this.runtime?.hudVars?.get('Score') || this.kills * 25;
+    const pos = localObj.mesh.position;
+    const x = Math.round(pos.x * 100) / 100;
+    const y = Math.round(pos.y * 100) / 100;
+    const z = Math.round(pos.z * 100) / 100;
+    const ry = Math.round((localObj.mesh.rotation.y || 0) * 100) / 100;
+    const hy = Math.round((localObj.headYaw || 0) * 100) / 100;
+    const hp = Math.round((this.runtime?.health !== null && this.runtime?.health !== undefined) ? this.runtime.health : 100);
+    const mh = Math.round(this.runtime?.maxHealth || 100);
+    const cr = localObj.isCrouching ? 1 : 0;
+    const h = Math.round((this.engine.fpPitch || 0) * 100) / 100;
+    const sc = Math.round(this.runtime?.hudVars?.get('Score') || this.kills * 25);
 
-    const packet = {
-      type: 'state',
-      peerId: this.clientId,
-      name: this.playerName,
-      team: this.team,
-      color: localObj.color || '#38bdf8',
-      seq: latest.seq,
-      sentAt: performance.now(),
-      pos: [
-        Number(latest.pos.x.toFixed(3)),
-        Number(latest.pos.y.toFixed(3)),
-        Number(latest.pos.z.toFixed(3))
-      ],
-      rotY: Number(latest.rotY.toFixed(3)),
-      headYaw: Number((latest.headYaw || 0).toFixed(3)),
-      headPitch: Number((latest.headPitch || 0).toFixed(3)),
-      crouch: Boolean(localObj.isCrouching),
-      hp: Math.round(localHp),
-      maxHp: this.runtime?.maxHealth || 100,
-      kills: this.kills,
-      score: Math.round(localScore)
-    };
+    const prev = this._lastSentState;
+    const moved = !prev ||
+      Math.abs(x - prev.x) > 0.02 ||
+      Math.abs(y - prev.y) > 0.02 ||
+      Math.abs(z - prev.z) > 0.02 ||
+      Math.abs(ry - prev.ry) > 0.03 ||
+      Math.abs(h - prev.h) > 0.04 ||
+      hp !== prev.hp ||
+      cr !== prev.cr ||
+      this.kills !== prev.k ||
+      sc !== prev.sc;
 
-    // 1. Broadcast state over WebRTC P2P + Local BroadcastChannel
-    this.sendWithLatency(packet);
+    if (moved || now - this._lastSentStateAt >= 500) {
+      this._lastSentState = { x, y, z, ry, hy, hp, cr, h, k: this.kills, sc };
+      this._lastSentStateAt = now;
+      this.sendRawPacket({
+        t: 's',
+        id: this.clientId,
+        n: this.playerName,
+        tm: this.team,
+        c: localObj.color || '#38bdf8',
+        p: [x, y, z],
+        ry,
+        hy,
+        hp,
+        mh,
+        cr,
+        h,
+        k: this.kills,
+        sc
+      }, true);
+    }
 
-    // 2. Post to local HTTP relay if running on localhost server
-    this.syncHttpRelay(packet);
-
-    // 3. Authoritative Server Validation & Rollback Reconciliation
-    this.processAuthoritativeReconciliation(packet);
-
-    // 4. Step any local AI Bots
     this.stepSimulatedBots();
 
-    // Cleanup timed-out human peers (>9s silence)
-    const now = performance.now();
+    // Update role tag after coordinator changes
+    const expectedRole = (this.ws?.readyState === WebSocket.OPEN || this.mqttConnected)
+      ? (this.isRoomHost() ? 'host' : 'client')
+      : this.rtcRole;
+    if (expectedRole !== this.rtcRole && this.rtcRole !== 'connecting') {
+      this.rtcRole = expectedRole;
+      this.updateNetworkStatusUI();
+    }
+
+    // Cleanup timed-out human peers (>10s silence)
     for (const [peerId, peer] of this.remotePeers.entries()) {
       if (peer.isBot) continue;
-      if (now - peer.lastSeen > 9000) {
+      if (now - peer.lastSeen > 10000) {
         const leftName = peer.name;
         this.removeRemotePeer(peerId);
-        this.addKillFeedItem(`🔴 ${leftName} disconnected`, '#f87171');
+        this.addKillFeedItem(`🔴 ${leftName} odadan ayrıldı`, '#f87171');
         for (const fn of this.onLeaveHandlers) fn(leftName);
       }
     }
   }
 
-  sendRawPacket(pkt) {
+  sendRawPacket(pkt, isState = false) {
+    this._packetsSentLastSec++;
     if (this.channel) {
-      try {
-        this.channel.postMessage(pkt);
-      } catch (e) {}
+      try { this.channel.postMessage(pkt); } catch (_) {}
     }
 
-    if (this.rtcRole === 'client' && this.rtcHostConn && this.rtcHostConn.open) {
+    let raw = null;
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       try {
-        this.rtcHostConn.send(pkt);
-      } catch (e) {}
-    } else if (this.rtcRole === 'host') {
-      for (const conn of this.rtcClientConns.values()) {
-        if (conn.open) {
-          try {
-            conn.send(pkt);
-          } catch (e) {}
-        }
-      }
+        raw = JSON.stringify(pkt);
+        this.ws.send(raw);
+      } catch (_) {}
+      return;
+    }
+
+    if (this.mqttClient && this.mqttConnected) {
+      try {
+        raw = raw || JSON.stringify(pkt);
+        const suffix = isState ? 's' : 'e';
+        this.mqttClient.publish(`${this.TOPIC_PREFIX}/room/${this.roomId}/${suffix}`, raw, { qos: 0 });
+      } catch (_) {}
     }
   }
 
   sendWithLatency(pkt) {
-    const delay = Math.max(0, this.simulatedPingMs * 0.5 + (Math.random() - 0.5) * this.simulatedJitterMs);
-    if (delay <= 2) {
-      this.sendRawPacket(pkt);
-    } else {
-      setTimeout(() => this.sendRawPacket(pkt), delay);
-    }
+    this.sendRawPacket(pkt, pkt?.t === 's' || pkt?.type === 'state');
   }
 
-  syncHttpRelay(packet) {
-    if (window.location.protocol !== 'http:' && window.location.protocol !== 'https:') return;
-    if (window.location.hostname !== 'localhost' && window.location.hostname !== '127.0.0.1' && !window.location.port) return;
-    fetch('/api/net/sync', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ room: this.roomId, packet })
-    })
-      .then((r) => (r.ok ? r.json() : null))
-      .then((data) => {
-        if (!data || !Array.isArray(data.peers)) return;
-        for (const peerPkt of data.peers) {
-          if (peerPkt.peerId !== this.clientId) {
-            this.handleIncomingPacket(peerPkt, 'http');
-          }
-        }
-      })
-      .catch(() => {});
-  }
-
-  processAuthoritativeReconciliation(clientPacket) {
-    const totalRtt = Math.max(
-      2,
-      Math.round(this.realRttMs + this.simulatedPingMs + (Math.random() - 0.5) * this.simulatedJitterMs)
-    );
-    this.lastMeasuredPing = totalRtt;
-
-    setTimeout(() => {
-      if (!this.connected || !this.engine.isPlaying) return;
-      const localObj = this.getLocalPlayerEntry();
-      if (!localObj) return;
-
-      // Free open-world position synchronization without arbitrary arena/grid boundaries
-      const authX = Number(clientPacket.pos[0]) || 0;
-      const authY = Math.max(-50, Number(clientPacket.pos[1]) || 0.45);
-      const authZ = Number(clientPacket.pos[2]) || 0;
-      const authPos = new THREE.Vector3(authX, authY, authZ);
-
-      this.lastAckedSeq = clientPacket.seq;
-      if (!this.rollbackEnabled) return;
-
-      const histIndex = this.historyBuffer.findIndex((h) => h.seq === clientPacket.seq);
-      if (histIndex === -1) return;
-
-      const predictedAtAck = this.historyBuffer[histIndex];
-      const discrepancy = predictedAtAck.pos.distanceTo(authPos);
-
-      if (discrepancy > 0.08) {
-        const beforeRollbackPos = localObj.mesh.position.clone();
-        const replayedPos = authPos.clone();
-
-        for (let i = histIndex + 1; i < this.historyBuffer.length; i++) {
-          const prev = this.historyBuffer[i - 1];
-          const curr = this.historyBuffer[i];
-          const delta = curr.pos.clone().sub(prev.pos);
-          replayedPos.add(delta);
-          curr.pos.copy(replayedPos);
-        }
-
-        localObj.mesh.position.copy(replayedPos);
-        this.reconcileOffset.copy(beforeRollbackPos).sub(replayedPos);
-        this.rollbackCount++;
-        this.updateNetworkStatusUI();
-      }
-
-      if (histIndex > 0) {
-        this.historyBuffer.splice(0, histIndex);
-      }
-    }, totalRtt);
-  }
-
-  triggerTestRollbackImpulse() {
-    const localObj = this.getLocalPlayerEntry();
-    if (!localObj || this.historyBuffer.length === 0) return;
-    this.historyBuffer[0].pos.x += 2.2;
-  }
+  triggerTestRollbackImpulse() {}
 
   // ==========================================
   // PVP HIT DETECTION & COMBAT SYNC
@@ -7275,25 +8179,23 @@
     if (this.remotePeers.size === 0 || this.engine.is3DPaused) return;
     for (const [objId, obj] of this.engine.objects.entries()) {
       if (!obj.projectileVelocity || !obj.visible) continue;
-      // Local player's shots are named 'Projectile'; remote replicated or bot shots are 'NetProjectile'
+
       if (obj.name === 'NetProjectile' || obj.botShooterId) {
-        // Check if an AI Bot or enemy peer's projectile hits the local player!
         const localObj = this.getLocalPlayerEntry();
         if (localObj) {
           const playerCenter = localObj.mesh.position.clone().add(new THREE.Vector3(0, localObj.isCrouching ? 0.5 : 0.9, 0));
           const distToCenter = obj.mesh.position.distanceTo(playerCenter);
           const hDist = Math.hypot(obj.mesh.position.x - localObj.mesh.position.x, obj.mesh.position.z - localObj.mesh.position.z);
           const vDist = Math.abs(obj.mesh.position.y - playerCenter.y);
-          const playerBox = new THREE.Box3().setFromObject(localObj.mesh);
-          playerBox.expandByScalar(0.12);
 
-          if (distToCenter < 0.95 || (hDist < 0.65 && vDist < 1.15) || playerBox.containsPoint(obj.mesh.position)) {
-            this.engine.spawnParticleBurst(obj.mesh.position.clone(), '#ef4444', 12);
+          if (distToCenter < 0.92 || (hDist < 0.62 && vDist < 1.1)) {
+            this.engine.spawnParticleBurst(obj.mesh.position.clone(), '#ef4444', 10);
             this.engine.destroyObjectInPlay(objId, true);
-            const attackerName = obj.botShooterName || 'Cyber_Bot';
-            const attackerId = obj.botShooterId || 'bot';
-            const botShotDmg = Number(obj.damage) || 6;
-            this.applyDamageToLocalPlayer(botShotDmg, attackerName, attackerId);
+            // Fix: only apply damage here for AI Bot shots; human PvP shots arrive via pvp_hit packet (no double damage!)
+            if (obj.botShooterId) {
+              const botShotDmg = Number(obj.damage) || 6;
+              this.applyDamageToLocalPlayer(botShotDmg, obj.botShooterName || 'Cyber_Bot', obj.botShooterId);
+            }
           }
         }
         continue;
@@ -7332,7 +8234,6 @@
         peer.mesh.traverse((ch) => meshToPeer.set(ch, peer));
       }
 
-      // Include solid scene objects so walls block crosshair shots
       const solidMeshes = [];
       for (const obj of this.engine.objects.values()) {
         if (obj.solid && obj.visible && obj.type !== 'plane' && !obj.heldById && !obj.projectileVelocity) {
@@ -7350,7 +8251,6 @@
           this.dealDamageToPeer(hitPeer, dmg);
           return true;
         } else {
-          // Shot hit a solid wall / obstacle!
           this.engine.spawnParticleBurst(firstHit.point, '#94a3b8', 8);
           this.runtime?.playTone(320, 0.05);
           return false;
@@ -7359,7 +8259,6 @@
       return false;
     }
 
-    // 'nearest' enemy player
     const localObj = this.getLocalPlayerEntry();
     if (!localObj) return false;
     let bestPeer = null;
@@ -7387,7 +8286,7 @@
     if (peer.isBot) {
       peer.hp = Math.max(0, (peer.hp ?? 50) - damage);
       if (peer.aiMode === 'patrol') {
-        peer.aiMode = 'hunter'; // Bot fights back when provoked!
+        peer.aiMode = 'hunter';
         this.attachHunterAK47(peer);
       }
       this.refreshPeerTag(peer);
@@ -7398,8 +8297,8 @@
         this.runtime?.hudVars?.set('Score', prevScore + 25);
         this.runtime?.renderHud();
         this.runtime?.playSynthSound('win');
-        this.addKillFeedItem(`⚔️ ${this.playerName} 💥 ${peer.name} (+25 Score)`, '#facc15');
-        this.engine.spawnParticleBurst(peer.mesh.position.clone(), peer.color || '#a855f7', 26);
+        this.addKillFeedItem(`⚔️ ${this.playerName} 💥 ${peer.name} (+25)`, '#facc15');
+        this.engine.spawnParticleBurst(peer.mesh.position.clone(), peer.color || '#a855f7', 24);
 
         peer.mesh.visible = false;
         setTimeout(() => {
@@ -7423,7 +8322,6 @@
       return;
     }
 
-    // Human peer over WebRTC / LAN
     const hitId = `${this.clientId}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     this.sendRawPacket({
       type: 'pvp_hit',
@@ -7473,7 +8371,7 @@
 
     if (this.runtime.health <= 0) {
       this.deaths++;
-      this.addKillFeedItem(`💀 ${attackerName} eliminated you!`, '#ef4444');
+      this.addKillFeedItem(`💀 ${attackerName} seni eledi!`, '#ef4444');
 
       this.sendRawPacket({
         type: 'pvp_kill',
@@ -7484,10 +8382,8 @@
         killerName: attackerName
       });
 
-      // Trigger health zero / death handlers
       this.runtime.triggerHealthZeroHandlers();
 
-      // Respawn local player after brief reset
       this.runtime.health = this.runtime.maxHealth || 100;
       this.runtime.renderHud();
       const localObj = this.getLocalPlayerEntry();
@@ -7495,66 +8391,57 @@
         const rx = (Math.random() - 0.5) * 12;
         const rz = (Math.random() - 0.5) * 12;
         localObj.mesh.position.set(rx, 2.2, rz);
-        this.engine.spawnParticleBurst(localObj.mesh.position.clone(), '#38bdf8', 20);
+        this.engine.spawnParticleBurst(localObj.mesh.position.clone(), '#38bdf8', 18);
       }
     }
   }
 
   // ==========================================
-  // PACKET ROUTER
+  // PACKET ROUTER (Compact + Legacy compatible)
   // ==========================================
   handleIncomingPacket(pkt) {
-    if (!pkt || pkt.peerId === this.clientId) return;
+    if (!pkt) return;
+    const senderId = pkt.id || pkt.peerId;
+    if (!senderId || senderId === this.clientId) return;
 
-    if (pkt.type === 'ping_req') {
-      this.sendRawPacket({
-        type: 'pong_res',
-        peerId: this.clientId,
-        targetId: pkt.peerId,
-        t0: pkt.t0
-      });
-      return;
-    }
+    // Fast path: compact state packet
+    if (pkt.t === 's') {
+      if (!this.remotePeers.has(senderId) && this.getHumanPlayerCount() >= this.maxPlayers) {
+        return;
+      }
+      const peer = this.ensureRemotePeer(senderId, pkt.n, pkt.c, pkt.tm);
+      peer.lastSeen = performance.now();
+      peer.hp = pkt.hp ?? peer.hp ?? 100;
+      peer.maxHp = pkt.mh || 100;
+      peer.kills = pkt.k || 0;
+      peer.score = pkt.sc || 0;
+      peer.crouch = Boolean(pkt.cr);
 
-    if (pkt.type === 'pong_res') {
-      if (pkt.targetId === this.clientId && typeof pkt.t0 === 'number') {
-        const rtt = Math.max(1, performance.now() - pkt.t0);
-        this.realRttMs = this.realRttMs * 0.6 + rtt * 0.4;
-        const peer = this.remotePeers.get(pkt.peerId);
-        if (peer) peer.ping = Math.round(rtt + this.simulatedPingMs);
-        this.updateNetworkStatusUI();
+      if (pkt.c && peer.color !== pkt.c) {
+        peer.color = pkt.c;
+        this.applyColorToPeerMesh(peer, pkt.c);
       }
-      return;
-    }
+      if (pkt.tm && peer.team !== pkt.tm) {
+        peer.team = pkt.tm;
+      }
 
-    if (pkt.type === 'welcome_sync') {
-      if (Array.isArray(pkt.sharedVars)) {
-        for (const [k, v] of pkt.sharedVars) {
-          this.sharedVars.set(k, v);
-          this.runtime?.hudVars?.set(`🌐 ${k}`, v);
-        }
-        this.runtime?.renderHud();
+      if (Array.isArray(pkt.p) && pkt.p.length >= 3) {
+        peer.snapshots.push({
+          time: performance.now(),
+          pos: new THREE.Vector3(pkt.p[0], pkt.p[1], pkt.p[2]),
+          rotY: pkt.ry || 0,
+          headYaw: pkt.hy || 0,
+          headPitch: pkt.h || 0
+        });
+        if (peer.snapshots.length > 10) peer.snapshots.shift();
       }
-      if (Array.isArray(pkt.placedBlocks) && this.placedWorldBlocks.length === 0) {
-        for (const blk of pkt.placedBlocks) {
-          this.placedWorldBlocks.push(blk);
-          this.engine.addObject({
-            type: blk.blockType || 'cube',
-            color: blk.color || '#22c55e',
-            position: blk.position || [0, 0.75, 0],
-            solid: true,
-            gravity: false,
-            isClone: true,
-            silent: true
-          });
-        }
-      }
+      this.refreshPeerTag(peer);
       return;
     }
 
     if (pkt.type === 'room_config') {
       if (pkt.maxPlayers !== undefined && pkt.maxPlayers !== null) {
-        this.maxPlayers = Math.max(1, Math.min(64, Math.round(Number(pkt.maxPlayers) || 16)));
+        this.maxPlayers = Math.max(2, Math.min(16, Math.round(Number(pkt.maxPlayers) || 10)));
         this.updateNetworkStatusUI();
         if (this.scoreboardOpen) this.renderScoreboard();
       }
@@ -7564,98 +8451,89 @@
     if (pkt.type === 'room_full') {
       if (!pkt.targetId || pkt.targetId === this.clientId) {
         const cap = pkt.maxPlayers || this.maxPlayers;
-        this.engine?.showToast(`🚫 Room is full! (Max ${cap} players)`, 4);
-        this.addKillFeedItem(`🚫 Room "${this.roomId}" is full (${cap}/${cap} players).`, '#f87171');
+        this.engine?.showToast(`🚫 Oda dolu! (Maks ${cap} oyuncu)`, 4);
+        this.addKillFeedItem(`🚫 "${this.roomCode || this.roomId}" dolu (${cap}/${cap}).`, '#f87171');
         this.disconnect(true);
       }
       return;
     }
 
     if (pkt.type === 'join') {
-      const isNew = !this.remotePeers.has(pkt.peerId);
-      if (isNew && this.getOnlinePlayerCount() >= this.maxPlayers) {
-        if (this.isRoomHost() || (source === 'local' && this.clientId < pkt.peerId)) {
+      const isNew = !this.remotePeers.has(senderId);
+      if (isNew && this.getHumanPlayerCount() >= this.maxPlayers) {
+        if (this.isRoomHost()) {
           this.sendRawPacket({
             type: 'room_full',
-            targetId: pkt.peerId,
+            targetId: senderId,
             maxPlayers: this.maxPlayers
           });
         }
         return;
       }
-      const peer = this.ensureRemotePeer(pkt.peerId, pkt.name, pkt.color, pkt.team);
+      const peer = this.ensureRemotePeer(senderId, pkt.name, pkt.color, pkt.team);
       peer.lastSeen = performance.now();
       if (isNew) {
-        this.addKillFeedItem(`🟢 ${pkt.name} joined the room!`, '#4ade80');
+        this.addKillFeedItem(`🟢 ${pkt.name} odaya katıldı!`, '#4ade80');
         for (const fn of this.onJoinHandlers) fn(pkt.name);
 
-        // Reply with our own presence so BroadcastChannel / Mesh peers discover us immediately
+        // Trim bots if room has real players now
+        if (this.getHumanPlayerCount() >= 2) {
+          this._enforceBotCap();
+        }
+
+        // Send our immediate presence so late joiner sees us right away
         const localObj = this.getLocalPlayerEntry();
         this.sendRawPacket({
-          type: 'state',
-          peerId: this.clientId,
-          name: this.playerName,
-          team: this.team,
-          color: localObj?.color || '#38bdf8',
-          seq: this.currentSeq,
-          pos: localObj
-            ? [localObj.mesh.position.x, localObj.mesh.position.y, localObj.mesh.position.z]
-            : [0, 0.85, 0],
-          rotY: localObj?.mesh.rotation.y || 0,
-          headYaw: localObj?.headYaw || 0,
-          headPitch: this.engine.fpPitch || 0,
-          hp: this.runtime?.health ?? 100,
-          maxHp: 100,
-          kills: this.kills,
-          score: this.runtime?.hudVars?.get('Score') || 0
-        });
+          t: 's',
+          id: this.clientId,
+          n: this.playerName,
+          tm: this.team,
+          c: localObj?.color || '#38bdf8',
+          p: localObj ? [Number(localObj.mesh.position.x.toFixed(2)), Number(localObj.mesh.position.y.toFixed(2)), Number(localObj.mesh.position.z.toFixed(2))] : [0, 0.85, 0],
+          ry: Number((localObj?.mesh.rotation.y || 0).toFixed(2)),
+          hy: Number((localObj?.headYaw || 0).toFixed(2)),
+          h: Number((this.engine.fpPitch || 0).toFixed(2)),
+          hp: Math.round(this.runtime?.health ?? 100),
+          mh: Math.round(this.runtime?.maxHealth || 100),
+          cr: localObj?.isCrouching ? 1 : 0,
+          k: this.kills,
+          sc: Math.round(this.runtime?.hudVars?.get('Score') || 0)
+        }, true);
       }
       return;
     }
 
     if (pkt.type === 'leave') {
-      const peer = this.remotePeers.get(pkt.peerId);
-      const name = peer?.name || pkt.name || pkt.peerId;
-      this.removeRemotePeer(pkt.peerId);
-      this.addKillFeedItem(`🔴 ${name} left the room`, '#f87171');
+      const peer = this.remotePeers.get(senderId);
+      const name = peer?.name || pkt.name || senderId;
+      this.removeRemotePeer(senderId);
+      this.addKillFeedItem(`🔴 ${name} odadan ayrıldı`, '#f87171');
       for (const fn of this.onLeaveHandlers) fn(name);
       return;
     }
 
     if (pkt.type === 'state') {
-      if (!this.remotePeers.has(pkt.peerId) && this.getOnlinePlayerCount() >= this.maxPlayers) {
-        return;
-      }
-      const peer = this.ensureRemotePeer(pkt.peerId, pkt.name, pkt.color, pkt.team);
-      peer.lastSeen = performance.now();
-      peer.hp = pkt.hp ?? peer.hp ?? 100;
-      peer.maxHp = pkt.maxHp || 100;
-      peer.kills = pkt.kills || 0;
-      peer.score = pkt.score || 0;
-      peer.crouch = Boolean(pkt.crouch);
-
-      if (pkt.color && peer.color !== pkt.color) {
-        peer.color = pkt.color;
-        this.applyColorToPeerMesh(peer, pkt.color);
-      }
-      if (pkt.team && peer.team !== pkt.team) {
-        peer.team = pkt.team;
-      }
-
-      peer.snapshots.push({
-        time: performance.now(),
-        pos: new THREE.Vector3(pkt.pos[0], pkt.pos[1], pkt.pos[2]),
-        rotY: pkt.rotY || 0,
-        headYaw: pkt.headYaw || 0,
-        headPitch: pkt.headPitch || 0
+      this.handleIncomingPacket({
+        t: 's',
+        id: senderId,
+        n: pkt.name,
+        tm: pkt.team,
+        c: pkt.color,
+        p: pkt.pos,
+        ry: pkt.rotY,
+        hy: pkt.headYaw,
+        h: pkt.headPitch,
+        hp: pkt.hp,
+        mh: pkt.maxHp,
+        cr: pkt.crouch ? 1 : 0,
+        k: pkt.kills,
+        sc: pkt.score
       });
-      if (peer.snapshots.length > 20) peer.snapshots.shift();
-      this.refreshPeerTag(peer);
       return;
     }
 
     if (pkt.type === 'chat') {
-      const peer = this.ensureRemotePeer(pkt.peerId, pkt.name, pkt.color, pkt.team);
+      const peer = this.ensureRemotePeer(senderId, pkt.name, pkt.color, pkt.team);
       peer.chatText = pkt.text;
       peer.chatExpireAt = performance.now() + 3800;
       this.refreshPeerTag(peer);
@@ -7667,12 +8545,18 @@
 
     if (pkt.type === 'pvp_hit') {
       if (pkt.hitId && this.processedHitIds.has(pkt.hitId)) return;
-      if (pkt.hitId) this.processedHitIds.add(pkt.hitId);
+      if (pkt.hitId) {
+        this.processedHitIds.add(pkt.hitId);
+        if (this.processedHitIds.size > 300) {
+          const first = this.processedHitIds.values().next().value;
+          this.processedHitIds.delete(first);
+        }
+      }
 
       if (pkt.targetId === this.clientId) {
         this.applyDamageToLocalPlayer(
           Number(pkt.damage) || 20,
-          pkt.attackerName || 'Enemy',
+          pkt.attackerName || 'Rakip',
           pkt.attackerId
         );
       } else {
@@ -7721,9 +8605,13 @@
   replicateWorldAction(actionType, data = {}) {
     if (actionType === 'placeBlock') {
       this.placedWorldBlocks.push(data);
+      if (this.placedWorldBlocks.length > 60) this.placedWorldBlocks.shift();
+      this._solidCacheDirty = true;
+    } else if (actionType === 'destroyObject') {
+      this._solidCacheDirty = true;
     }
     if (!this.connected) return;
-    this.sendWithLatency({
+    this.sendRawPacket({
       type: 'world_action',
       peerId: this.clientId,
       actionType,
@@ -7735,6 +8623,7 @@
     const { actionType, data } = pkt;
     if (actionType === 'placeBlock') {
       this.placedWorldBlocks.push(data);
+      if (this.placedWorldBlocks.length > 60) this.placedWorldBlocks.shift();
       const spawned = this.engine.addObject({
         type: data.blockType || 'cube',
         color: data.color || '#22c55e',
@@ -7744,11 +8633,13 @@
         isClone: true,
         silent: true
       });
+      this._solidCacheDirty = true;
       this.engine.spawnParticleBurst(spawned.mesh.position, data.color || '#22c55e', 8);
     } else if (actionType === 'destroyObject') {
       const target = this.engine.findObjectByNameOrId(data.targetIdOrName);
       if (target) {
         this.engine.destroyObjectInPlay(target.id, true);
+        this._solidCacheDirty = true;
       }
     } else if (actionType === 'shoot') {
       const dir = new THREE.Vector3(...(data.dir || [0, 0, 1]));
@@ -7780,7 +8671,7 @@
 
   broadcastNetworkEvent(eventName, payload = '') {
     if (!this.connected) return;
-    this.sendWithLatency({
+    this.sendRawPacket({
       type: 'net_event',
       peerId: this.clientId,
       eventName: String(eventName || 'ping'),
@@ -7791,7 +8682,7 @@
   // ==========================================
   // REMOTE AVATAR MESH, TAGS & INTERPOLATION
   // ==========================================
-  ensureRemotePeer(peerId, name = 'Remote_Player', color = '#38bdf8', team = 'ffa') {
+  ensureRemotePeer(peerId, name = 'Oyuncu', color = '#38bdf8', team = 'ffa') {
     if (this.remotePeers.has(peerId)) {
       const existing = this.remotePeers.get(peerId);
       if (name && existing.name !== name) {
@@ -7823,7 +8714,7 @@
       maxHp: 100,
       kills: 0,
       score: 0,
-      ping: 18,
+      ping: 0,
       crouch: false,
       chatText: '',
       chatExpireAt: 0,
@@ -7878,24 +8769,65 @@
     }
   }
 
+  clearBots() {
+    for (const [peerId, peer] of Array.from(this.remotePeers.entries())) {
+      if (peer.isBot) this.removeRemotePeer(peerId);
+    }
+  }
+
+  _enforceBotCap() {
+    const cap = this.connected && this.getHumanPlayerCount() >= 2
+      ? Math.min(this.maxBots, 2)
+      : this.maxBots;
+    if (!this.botsEnabled) {
+      this.clearBots();
+      return;
+    }
+    const botIds = [];
+    for (const [id, p] of this.remotePeers.entries()) {
+      if (p.isBot) botIds.push(id);
+    }
+    while (botIds.length > cap) {
+      const rem = botIds.pop();
+      this.removeRemotePeer(rem);
+    }
+  }
+
   // ==========================================
-  // MULTI-BOT SMART AI PEERS (Patrol / Friendly / Hunter PVP)
+  // CACHED SOLID AABBs (Eliminates per-frame lag)
   // ==========================================
+  rebuildSolidBoxCache(force = false) {
+    const now = performance.now();
+    if (!force && !this._solidCacheDirty && now - this._solidCacheTime < 1500) {
+      return this._solidBoxesCache;
+    }
+    this._solidCacheDirty = false;
+    this._solidCacheTime = now;
+    const boxes = [];
+    if (this.engine && this.engine.objects) {
+      for (const obj of this.engine.objects.values()) {
+        if (!obj.solid || !obj.visible || obj.type === 'plane' || obj.heldById || obj.projectileVelocity) continue;
+        if (obj.mesh) obj.mesh.updateMatrixWorld(true);
+        const box = new THREE.Box3().setFromObject(obj.mesh);
+        boxes.push({ id: obj.id, obj, box });
+      }
+    }
+    this._solidBoxesCache = boxes;
+    return boxes;
+  }
+
   isPositionCollidingSolid(x, y, z, radius = 0.55, height = 1.75) {
-    if (!this.engine || !this.engine.objects) return false;
-    const footY = y - 0.7; // peer.mesh.position.y=0.85 has feet near y=0.0..0.15
+    const cache = this.rebuildSolidBoxCache();
+    const footY = y - 0.7;
     const headY = y + height * 0.65;
-    const testBox = new THREE.Box3(
-      new THREE.Vector3(x - radius, footY + 0.15, z - radius),
-      new THREE.Vector3(x + radius, headY, z + radius)
-    );
-    for (const obj of this.engine.objects.values()) {
-      if (!obj.solid || !obj.visible || obj.type === 'plane' || obj.heldById || obj.projectileVelocity) continue;
-      if (obj.mesh) obj.mesh.updateMatrixWorld(true);
-      const objBox = new THREE.Box3().setFromObject(obj.mesh);
-      // Ignore flat ground slabs below feet and high ceilings above head
-      if (objBox.max.y <= footY + 0.22 || objBox.min.y >= headY) continue;
-      if (testBox.intersectsBox(objBox)) {
+    const minX = x - radius, maxX = x + radius;
+    const minY = footY + 0.15, maxY = headY;
+    const minZ = z - radius, maxZ = z + radius;
+
+    for (let i = 0; i < cache.length; i++) {
+      const b = cache[i].box;
+      if (b.max.y <= footY + 0.22 || b.min.y >= headY) continue;
+      if (maxX >= b.min.x && minX <= b.max.x && maxY >= b.min.y && minY <= b.max.y && maxZ >= b.min.z && minZ <= b.max.z) {
         return true;
       }
     }
@@ -7903,22 +8835,22 @@
   }
 
   getMinDistanceToSolid(x, y, z, height = 1.75, ignoreId = null) {
-    if (!this.engine || !this.engine.objects) return Infinity;
+    const cache = this.rebuildSolidBoxCache();
     let minDist = Infinity;
     const footY = y - 0.7;
     const headY = y + height * 0.65;
-    for (const obj of this.engine.objects.values()) {
-      if (obj.id === ignoreId) continue;
-      if (!obj.solid || !obj.visible || obj.type === 'plane' || obj.heldById || obj.projectileVelocity) continue;
-      if (obj.mesh) obj.mesh.updateMatrixWorld(true);
-      const objBox = new THREE.Box3().setFromObject(obj.mesh);
-      if (objBox.max.y <= footY + 0.22 || objBox.min.y >= headY) continue;
-      const clampedX = Math.max(objBox.min.x, Math.min(x, objBox.max.x));
-      const clampedZ = Math.max(objBox.min.z, Math.min(z, objBox.max.z));
-      if (x >= objBox.min.x && x <= objBox.max.x && z >= objBox.min.z && z <= objBox.max.z) {
-        return 0; // Strictly inside solid obstacle!
+
+    for (let i = 0; i < cache.length; i++) {
+      const entry = cache[i];
+      if (entry.id === ignoreId) continue;
+      const b = entry.box;
+      if (b.max.y <= footY + 0.22 || b.min.y >= headY) continue;
+      if (x >= b.min.x && x <= b.max.x && z >= b.min.z && z <= b.max.z) {
+        return 0;
       }
-      const d = Math.hypot(x - clampedX, z - clampedZ);
+      const cx = Math.max(b.min.x, Math.min(x, b.max.x));
+      const cz = Math.max(b.min.z, Math.min(z, b.max.z));
+      const d = Math.hypot(x - cx, z - cz);
       if (d < minDist) minDist = d;
     }
     return minDist;
@@ -7930,24 +8862,17 @@
       : null;
     const localObj = this.getLocalPlayerEntry();
 
-    let originX = 0;
-    let originZ = 0;
-    let botY = 0.85;
+    let originX = 0, originZ = 0, botY = 0.85;
     let nearEntityMode = false;
     let minStartRadius = 5.0;
 
     if (spawnerEntry && spawnerEntry.mesh) {
-      // Spawn right beside the entity that executed the "spawn AI peer" block!
       spawnerEntry.mesh.updateMatrixWorld(true);
       const sBox = new THREE.Box3().setFromObject(spawnerEntry.mesh);
       originX = spawnerEntry.mesh.position.x;
       originZ = spawnerEntry.mesh.position.z;
       botY = sBox.min.y > 0.55 ? sBox.min.y + 0.85 : 0.85;
-      const halfSpan = Math.max(
-        Math.abs(sBox.max.x - sBox.min.x) * 0.5,
-        Math.abs(sBox.max.z - sBox.min.z) * 0.5
-      );
-      // If spawner is the player character itself, spawn nearby (2.5m-4.5m); if a prop/spawner object, spawn right beside it!
+      const halfSpan = Math.max(Math.abs(sBox.max.x - sBox.min.x) * 0.5, Math.abs(sBox.max.z - sBox.min.z) * 0.5);
       const isPlayerSelf = localObj && spawnerEntry.id === localObj.id;
       minStartRadius = isPlayerSelf
         ? Math.max(2.6, halfSpan + 2.2)
@@ -7960,70 +8885,35 @@
       minStartRadius = 1.6;
       nearEntityMode = true;
     } else if (localObj && localObj.mesh) {
-      localObj.mesh.updateMatrixWorld(true);
       originX = localObj.mesh.position.x;
       originZ = localObj.mesh.position.z;
-      botY = 0.85;
       minStartRadius = 5.5;
     }
 
     const radii = nearEntityMode
-      ? [
-          minStartRadius,
-          minStartRadius + 1.0,
-          minStartRadius + 2.2,
-          minStartRadius + 3.6,
-          minStartRadius + 5.5,
-          minStartRadius + 8.0,
-          minStartRadius + 11.5,
-          minStartRadius + 16.0
-        ]
-      : [minStartRadius, minStartRadius + 2.5, minStartRadius + 5.0, 8.0, 11.0, 15.0, 20.0];
+      ? [minStartRadius, minStartRadius + 1.2, minStartRadius + 2.8, minStartRadius + 5.0, minStartRadius + 8.5]
+      : [minStartRadius, minStartRadius + 3.0, 9.0, 14.0, 20.0];
 
-    const requiredWallClearance = nearEntityMode ? 1.05 : 2.2;
-    const angleSteps = 24;
+    const reqClear = nearEntityMode ? 1.05 : 2.0;
     const startAng = (this.botCounter * 1.65) % (Math.PI * 2);
     let bestFallback = null;
     let bestClearance = -1;
 
     for (const r of radii) {
-      for (let i = 0; i < angleSteps; i++) {
-        const ang = startAng + (i * (Math.PI * 2 / angleSteps));
-        const testX = originX + Math.cos(ang) * r;
-        const testZ = originZ + Math.sin(ang) * r;
-
-        if (this.isPositionCollidingSolid(testX, botY, testZ, 0.65, 1.75)) continue;
-        const wallDist = this.getMinDistanceToSolid(testX, botY, testZ, 1.75, spawnerEntry?.id || null);
-        if (wallDist >= requiredWallClearance) {
-          return { x: testX, y: botY, z: testZ, angle: ang, radius: 2.8 };
-        }
-        if (wallDist > bestClearance) {
-          bestClearance = wallDist;
-          bestFallback = { x: testX, y: botY, z: testZ, angle: ang, radius: 2.8 };
+      for (let i = 0; i < 16; i++) {
+        const ang = startAng + (i * (Math.PI * 2 / 16));
+        const tx = originX + Math.cos(ang) * r;
+        const tz = originZ + Math.sin(ang) * r;
+        if (this.isPositionCollidingSolid(tx, botY, tz, 0.65, 1.75)) continue;
+        const wd = this.getMinDistanceToSolid(tx, botY, tz, 1.75, spawnerEntry?.id || null);
+        if (wd >= reqClear) return { x: tx, y: botY, z: tz, angle: ang, radius: 2.8 };
+        if (wd > bestClearance) {
+          bestClearance = wd;
+          bestFallback = { x: tx, y: botY, z: tz, angle: ang, radius: 2.8 };
         }
       }
     }
-
-    // Wide spiral grid search up to 36m so a bot can NEVER be forced inside a wall
-    for (let d = 2; d <= 36; d += 2) {
-      for (let a = 0; a < 16; a++) {
-        const ang = (a / 16) * Math.PI * 2;
-        const testX = originX + Math.cos(ang) * d;
-        const testZ = originZ + Math.sin(ang) * d;
-        if (this.isPositionCollidingSolid(testX, botY, testZ, 0.6, 1.75)) continue;
-        const wallDist = this.getMinDistanceToSolid(testX, botY, testZ, 1.75);
-        if (wallDist >= 1.0) {
-          return { x: testX, y: botY, z: testZ, angle: ang, radius: 2.8 };
-        }
-        if (wallDist > bestClearance) {
-          bestClearance = wallDist;
-          bestFallback = { x: testX, y: botY, z: testZ, angle: ang, radius: 2.8 };
-        }
-      }
-    }
-
-    if (bestFallback) return bestFallback;
-    return { x: originX, y: botY + 3.0, z: originZ, angle: 0, radius: 2.8 };
+    return bestFallback || { x: originX, y: botY + 3.0, z: originZ, angle: 0, radius: 2.8 };
   }
 
   attachHunterAK47(peer) {
@@ -8054,22 +8944,18 @@
     peer.mesh.add(weaponHolder);
     peer.hunterAkGroup = weaponHolder;
 
-    if (peer.mesh.userData.rightArmPivot) {
-      peer.mesh.userData.rightArmPivot.rotation.x = -1.25;
-    }
-    if (peer.mesh.userData.leftArmPivot) {
-      peer.mesh.userData.leftArmPivot.rotation.set(-0.95, 0, 0.25);
-    }
+    if (peer.mesh.userData.rightArmPivot) peer.mesh.userData.rightArmPivot.rotation.x = -1.25;
+    if (peer.mesh.userData.leftArmPivot) peer.mesh.userData.leftArmPivot.rotation.set(-0.95, 0, 0.25);
   }
 
   spawnSimulatedPeerBot(botName = '', aiMode = 'patrol', spawnerObjectId = null) {
-    if (!this.connected) {
-      this.connect(this.roomId || 'arena_1', this.playerName);
-    }
-    if (this.getOnlinePlayerCount() >= this.maxPlayers) {
-      this.engine?.showToast(`🚫 Max players limit reached (${this.getOnlinePlayerCount()}/${this.maxPlayers})!`, 3);
-      return null;
-    }
+    // Fix: Never auto-connect to multiplayer or exceed bot cap
+    if (!this.botsEnabled) return null;
+    const activeCap = (this.connected && this.getHumanPlayerCount() >= 2)
+      ? Math.min(this.maxBots, 2)
+      : this.maxBots;
+    if (this.getBotCount() >= activeCap) return null;
+
     this.botCounter++;
     const cleanMode = ['patrol', 'hunter', 'friendly'].includes(aiMode) ? aiMode : 'patrol';
     const palette = ['#a855f7', '#f43f5e', '#f59e0b', '#10b981', '#ec4899'];
@@ -8088,9 +8974,7 @@
     peer.maxHp = 50;
     peer.aiMode = cleanMode;
     peer.spawnerId = spawnerObjectId || null;
-    if (cleanMode === 'hunter') {
-      this.attachHunterAK47(peer);
-    }
+    if (cleanMode === 'hunter') this.attachHunterAK47(peer);
 
     const spawnPos = this.findSafeBotSpawnPosition(spawnerObjectId);
     peer.spawnOrigin = { x: spawnPos.x, y: spawnPos.y, z: spawnPos.z };
@@ -8107,62 +8991,42 @@
     }];
 
     this.refreshPeerTag(peer);
-    this.addKillFeedItem(`🤖 ${baseName} (${cleanMode.toUpperCase()}) joined the match!`, botColor);
-    for (const fn of this.onJoinHandlers) fn(baseName);
+    if (this.connected) {
+      this.addKillFeedItem(`🤖 ${baseName} oyuna katıldı`, botColor);
+    }
     return peer;
   }
 
   resolveBotCollision(curX, curZ, nextX, nextZ, radius = 0.48, botY = 0.85) {
     let outX = nextX;
     let outZ = nextZ;
-    if (!this.engine || !this.engine.objects) return { x: outX, z: outZ };
+    const cache = this.rebuildSolidBoxCache();
     const footY = botY - 0.7;
     const headY = botY + 1.15;
 
-    for (const obj of this.engine.objects.values()) {
-      if (!obj.solid || !obj.visible || obj.type === 'plane' || obj.heldById || obj.projectileVelocity) continue;
-      if (obj.mesh) obj.mesh.updateMatrixWorld(true);
-      const box = new THREE.Box3().setFromObject(obj.mesh);
-      if (box.max.y <= footY + 0.22 || box.min.y >= headY) continue;
-      box.min.x -= radius;
-      box.max.x += radius;
-      box.min.z -= radius;
-      box.max.z += radius;
-
-      // Check X axis motion
-      if (outX >= box.min.x && outX <= box.max.x && curZ >= box.min.z && curZ <= box.max.z) {
-        outX = curX;
-      }
-      // Check Z axis motion
-      if (outX >= box.min.x && outX <= box.max.x && outZ >= box.min.z && outZ <= box.max.z) {
-        outZ = curZ;
-      }
+    for (let i = 0; i < cache.length; i++) {
+      const b = cache[i].box;
+      if (b.max.y <= footY + 0.22 || b.min.y >= headY) continue;
+      const minX = b.min.x - radius, maxX = b.max.x + radius;
+      const minZ = b.min.z - radius, maxZ = b.max.z + radius;
+      if (outX >= minX && outX <= maxX && curZ >= minZ && curZ <= maxZ) outX = curX;
+      if (outX >= minX && outX <= maxX && outZ >= minZ && outZ <= maxZ) outZ = curZ;
     }
     return { x: outX, z: outZ };
   }
 
   hasLineOfSight(fromPos, toPos) {
-    if (!this.engine || !this.engine.objects) return true;
+    const cache = this.rebuildSolidBoxCache();
     const dir = toPos.clone().sub(fromPos);
     const dist = dir.length();
     if (dist < 0.2) return true;
     dir.normalize();
     const ray = new THREE.Ray(fromPos, dir);
+    const hitPt = new THREE.Vector3();
 
-    for (const obj of this.engine.objects.values()) {
-      if (!obj.solid || !obj.visible || obj.type === 'plane' || obj.heldById || obj.projectileVelocity) continue;
-      if (obj.mesh) obj.mesh.updateMatrixWorld(true);
-
-      const box = new THREE.Box3().setFromObject(obj.mesh);
-      const hitPt = new THREE.Vector3();
-      if (ray.intersectBox(box, hitPt)) {
-        if (fromPos.distanceTo(hitPt) < dist - 0.2) {
-          return false;
-        }
-      }
-      if (this.engine.intersectShapeRay) {
-        const hit = this.engine.intersectShapeRay(obj, fromPos, dir, dist - 0.2);
-        if (hit) return false;
+    for (let i = 0; i < cache.length; i++) {
+      if (ray.intersectBox(cache[i].box, hitPt)) {
+        if (fromPos.distanceTo(hitPt) < dist - 0.2) return false;
       }
     }
     return true;
@@ -8185,25 +9049,20 @@
       let headYaw = 0;
       let headPitch = 0;
 
-      // Safety depenetration: if a wall was placed onto the bot or bot ever overlaps a wall, eject immediately!
       if (this.isPositionCollidingSolid(bx, baseBotY, bz, 0.44, 1.65)) {
         const safe = this.findSafeBotSpawnPosition(peer.spawnerId, { x: bx, y: baseBotY, z: bz });
-        bx = safe.x;
-        bz = safe.z;
+        bx = safe.x; bz = safe.z;
         peer.mesh.position.set(bx, by, bz);
         peer.snapshots = [];
       }
 
-      let nextX = bx;
-      let nextZ = bz;
+      let nextX = bx, nextZ = bz;
 
       if (peer.aiMode === 'hunter' && localObj) {
-        // Chase & Strafe around local player + fire energy orbs!
         const toPlayer = localObj.mesh.position.clone().sub(peer.mesh.position);
         const dist = Math.hypot(toPlayer.x, toPlayer.z);
         rotY = Math.atan2(toPlayer.x, toPlayer.z);
 
-        // Vertical pitch aiming at player's chest/head
         const targetEyeY = (localObj.mesh.position.y || 0) + (localObj.isCrouching ? 0.6 : 1.1);
         const botEyeY = by + 1.2;
         const dY = targetEyeY - botEyeY;
@@ -8213,80 +9072,56 @@
           nextX += (toPlayer.x / Math.max(0.1, dist)) * 0.13;
           nextZ += (toPlayer.z / Math.max(0.1, dist)) * 0.13;
         } else {
-          // Gentle strafe sideways
           nextX += Math.cos(rotY) * 0.10 * Math.sin(peer.angle * 0.6);
           nextZ -= Math.sin(rotY) * 0.10 * Math.sin(peer.angle * 0.6);
         }
-        // Subtle hop instead of erratic jumping so player can aim comfortably
         by = baseBotY + Math.max(0, Math.sin(peer.angle * 0.9) - 0.7) * 0.4;
 
-        // Close-range melee attack when hunter bot gets close to player!
-        if (dist < 1.55 && Math.abs(dY) < 1.5) {
-          if (now - (peer.lastMeleeAt || 0) > 1600) {
-            peer.lastMeleeAt = now;
-            this.engine.spawnParticleBurst(localObj.mesh.position.clone().add(new THREE.Vector3(0, 1.0, 0)), '#ef4444', 10);
-            this.applyDamageToLocalPlayer(6, peer.name || 'Cyber_Bot', peer.id);
-          }
+        if (dist < 1.55 && Math.abs(dY) < 1.5 && now - (peer.lastMeleeAt || 0) > 1600) {
+          peer.lastMeleeAt = now;
+          this.engine.spawnParticleBurst(localObj.mesh.position.clone().add(new THREE.Vector3(0, 1.0, 0)), '#ef4444', 10);
+          this.applyDamageToLocalPlayer(6, peer.name || 'Cyber_Bot', peer.id);
         }
 
-        // Check line of sight from eye to player center before firing so bots do NOT shoot through walls!
         const botEyePos = new THREE.Vector3(bx, botEyeY, bz);
         const playerCenterPos = localObj.mesh.position.clone().add(new THREE.Vector3(0, localObj.isCrouching ? 0.6 : 1.0, 0));
-        const canSee = this.hasLineOfSight(botEyePos, playerCenterPos);
-
-        const baseAim = new THREE.Vector3(toPlayer.x, dY, toPlayer.z).normalize();
-        // Add slight natural aim inaccuracy so bots don't have 100% aimbot precision
-        const aimJitterX = (Math.random() - 0.5) * 0.22;
-        const aimJitterY = (Math.random() - 0.5) * 0.14;
-        const aimJitterZ = (Math.random() - 0.5) * 0.22;
-        const aimVec = new THREE.Vector3(
-          baseAim.x + aimJitterX,
-          baseAim.y + aimJitterY,
-          baseAim.z + aimJitterZ
-        ).normalize();
-
-        const startX = bx + baseAim.x * 0.9;
-        const startY = botEyeY + baseAim.y * 0.4;
-        const startZ = bz + baseAim.z * 0.9;
-        const startBlocked = this.isPositionCollidingSolid(startX, startY, startZ, 0.25, 0.4);
-
-        if (canSee && !startBlocked && now - (peer.lastShotAt || 0) > 1200 && dist < 20) {
-          peer.lastShotAt = now;
-          this.applyReplicatedWorldAction({
-            actionType: 'shoot',
-            data: {
-              projType: 'sphere',
-              color: '#ef4444',
-              speed: 16,
-              damage: 6,
-              startPos: [startX, startY, startZ],
-              dir: [aimVec.x, aimVec.y, aimVec.z],
-              botShooterId: peer.id,
-              botShooterName: peer.name
-            }
-          });
+        if (dist < 20 && now - (peer.lastShotAt || 0) > 1300 && this.hasLineOfSight(botEyePos, playerCenterPos)) {
+          const baseAim = new THREE.Vector3(toPlayer.x, dY, toPlayer.z).normalize();
+          const aimVec = new THREE.Vector3(
+            baseAim.x + (Math.random() - 0.5) * 0.22,
+            baseAim.y + (Math.random() - 0.5) * 0.14,
+            baseAim.z + (Math.random() - 0.5) * 0.22
+          ).normalize();
+          const sx = bx + baseAim.x * 0.9, sy = botEyeY + baseAim.y * 0.4, sz = bz + baseAim.z * 0.9;
+          if (!this.isPositionCollidingSolid(sx, sy, sz, 0.25, 0.4)) {
+            peer.lastShotAt = now;
+            this.applyReplicatedWorldAction({
+              actionType: 'shoot',
+              data: {
+                projType: 'sphere',
+                color: '#ef4444',
+                speed: 16,
+                damage: 6,
+                startPos: [sx, sy, sz],
+                dir: [aimVec.x, aimVec.y, aimVec.z],
+                botShooterId: peer.id,
+                botShooterName: peer.name
+              }
+            });
+          }
         }
       } else if (peer.aiMode === 'friendly' && localObj) {
-        const targetX = localObj.mesh.position.x + Math.cos(peer.angle * 0.5) * 3.0;
-        const targetZ = localObj.mesh.position.z + Math.sin(peer.angle * 0.5) * 3.0;
-        nextX += (targetX - bx) * 0.15;
-        nextZ += (targetZ - bz) * 0.15;
-        const toPlayer = localObj.mesh.position.clone().sub(peer.mesh.position);
-        const dist = Math.hypot(toPlayer.x, toPlayer.z);
+        const tx = localObj.mesh.position.x + Math.cos(peer.angle * 0.5) * 3.0;
+        const tz = localObj.mesh.position.z + Math.sin(peer.angle * 0.5) * 3.0;
+        nextX += (tx - bx) * 0.15;
+        nextZ += (tz - bz) * 0.15;
         rotY = Math.atan2(localObj.mesh.position.x - bx, localObj.mesh.position.z - bz);
         headYaw = Math.sin(peer.angle * 1.5) * 0.35;
-        const targetEyeY = (localObj.mesh.position.y || 0) + (localObj.isCrouching ? 0.6 : 1.1);
-        const botEyeY = by + 1.2;
-        headPitch = THREE.MathUtils.clamp(Math.atan2(targetEyeY - botEyeY, Math.max(0.1, dist)), -Math.PI * 0.44, Math.PI * 0.44);
       } else {
-        // 'patrol' smooth figure-8 / orbit around spawnOrigin (incremental step so it NEVER teleports through walls!)
-        const ox = peer.spawnOrigin?.x ?? 0;
-        const oz = peer.spawnOrigin?.z ?? 0;
+        const ox = peer.spawnOrigin?.x ?? 0, oz = peer.spawnOrigin?.z ?? 0;
         const pr = Math.min(peer.radius || 2.8, 3.6);
-        const goalX = ox + Math.cos(peer.angle) * pr;
-        const goalZ = oz + Math.sin(peer.angle * 0.85) * pr;
-        const dx = goalX - bx;
-        const dz = goalZ - bz;
+        const dx = (ox + Math.cos(peer.angle) * pr) - bx;
+        const dz = (oz + Math.sin(peer.angle * 0.85) * pr) - bz;
         const stepDist = Math.hypot(dx, dz);
         if (stepDist > 0.02) {
           const stepLen = Math.min(0.2, stepDist);
@@ -8295,36 +9130,21 @@
           rotY = Math.atan2(dx, dz);
         }
         headYaw = Math.sin(peer.angle * 2.2) * 1.1;
-        headPitch = Math.cos(peer.angle * 1.8) * 0.35;
       }
 
-      // Check solid wall collisions for bots so bots never penetrate or pass through walls!
       const res = this.resolveBotCollision(bx, bz, nextX, nextZ, 0.48, baseBotY);
-      bx = res.x;
-      bz = res.z;
+      bx = res.x; bz = res.z;
 
-      // Contact melee damage if enemy bot collides with player
       if (peer.aiMode !== 'friendly' && localObj) {
-        const toPlayer = localObj.mesh.position.clone().sub(peer.mesh.position);
-        const dist = Math.hypot(toPlayer.x, toPlayer.z);
-        if (dist < 1.25 && Math.abs(localObj.mesh.position.y - by) < 1.4) {
-          if (now - (peer.lastContactAt || 0) > 1800) {
-            peer.lastContactAt = now;
-            this.engine.spawnParticleBurst(localObj.mesh.position.clone().add(new THREE.Vector3(0, 0.9, 0)), '#ef4444', 8);
-            this.applyDamageToLocalPlayer(4, peer.name || 'Bot', peer.id);
-          }
+        const dist = Math.hypot(localObj.mesh.position.x - bx, localObj.mesh.position.z - bz);
+        if (dist < 1.25 && Math.abs(localObj.mesh.position.y - by) < 1.4 && now - (peer.lastContactAt || 0) > 1800) {
+          peer.lastContactAt = now;
+          this.applyDamageToLocalPlayer(4, peer.name || 'Bot', peer.id);
         }
       }
 
-      // Allow bots to roam smoothly with players without artificial arena boundaries
-      peer.snapshots.push({
-        time: now,
-        pos: new THREE.Vector3(bx, by, bz),
-        rotY,
-        headYaw,
-        headPitch
-      });
-      if (peer.snapshots.length > 15) peer.snapshots.shift();
+      peer.snapshots.push({ time: now, pos: new THREE.Vector3(bx, by, bz), rotY, headYaw, headPitch });
+      if (peer.snapshots.length > 8) peer.snapshots.shift();
     }
   }
 
@@ -8334,7 +9154,6 @@
     return a + diff * t;
   }
 
-  // Smooth 60 FPS Entity Interpolation + Shortest-Angle Rotation + Crouch & Walk Bobbing
   interpolateRemotePeers(dt) {
     const width = this.engine.container.clientWidth;
     const height = this.engine.container.clientHeight;
@@ -8352,10 +9171,9 @@
         const prevX = peer.mesh.position.x;
         const prevZ = peer.mesh.position.z;
 
-        peer.mesh.position.lerp(target.pos, Math.min(1, 13 * dt));
-        peer.mesh.rotation.y = this.lerpAngle(peer.mesh.rotation.y, target.rotY, Math.min(1, 14 * dt));
+        peer.mesh.position.lerp(target.pos, Math.min(1, 14 * dt));
+        peer.mesh.rotation.y = this.lerpAngle(peer.mesh.rotation.y, target.rotY, Math.min(1, 15 * dt));
 
-        // Subtle walk bobbing when moving horizontally
         const moved = Math.hypot(peer.mesh.position.x - prevX, peer.mesh.position.z - prevZ);
         if (moved > 0.004) {
           peer.walkPhase = (peer.walkPhase || 0) + moved * 7.5;
@@ -8364,7 +9182,6 @@
           peer.mesh.rotation.z *= 0.85;
         }
 
-        // Crouch scale interpolation
         const targetScaleY = peer.crouch ? 0.62 : 1.0;
         peer.mesh.scale.y = THREE.MathUtils.lerp(peer.mesh.scale.y, targetScaleY, Math.min(1, 12 * dt));
 
@@ -8377,13 +9194,11 @@
         }
       }
 
-      // Expire chat bubble cleanly
       if (peer.chatText && now >= peer.chatExpireAt) {
         peer.chatText = '';
         this.refreshPeerTag(peer);
       }
 
-      // Project floating overhead HP & Name tag above remote avatar
       if (peer.labelEl && width && height) {
         const worldPos = peer.mesh.position.clone();
         worldPos.y += peer.crouch ? 1.75 : 2.35;
@@ -8401,8 +9216,8 @@
     }
   }
 
-  setMaxPlayers(limit = 16) {
-    this.maxPlayers = Math.max(1, Math.min(64, Math.round(Number(limit) || 16)));
+  setMaxPlayers(limit = 10) {
+    this.maxPlayers = Math.max(2, Math.min(16, Math.round(Number(limit) || 10)));
     if (this.autoReconnectRoom) {
       this.autoReconnectRoom.maxPlayers = this.maxPlayers;
     }
@@ -8422,87 +9237,29 @@
     return this.maxPlayers;
   }
 
-  getOnlinePlayerCount() {
-    return (this.connected ? 1 : 0) + this.remotePeers.size;
-  }
-
   updateNetworkStatusUI() {
     const netBadge = document.getElementById('net-status-pill');
-    const modalStatus = document.getElementById('net-modal-status');
-    const btnJoin = document.getElementById('btn-net-join') || document.getElementById('btn-net-connect-play');
-    const btnLeave = document.getElementById('btn-net-leave') || document.getElementById('btn-net-disconnect');
-    const lobbyArea = document.getElementById('net-lobby-area');
-    const countEl = document.getElementById('net-connected-count');
-    const playersListEl = document.getElementById('net-players-list');
-
     if (!this.connected) {
       if (netBadge) netBadge.style.display = 'none';
       if (this.hudRoot) this.hudRoot.style.display = 'none';
-      if (modalStatus) {
-        modalStatus.textContent = 'Not Connected — Enter a Room Code to connect or share an Invite Link.';
-        modalStatus.style.color = '#94a3b8';
-      }
-      if (btnJoin) {
-        btnJoin.innerHTML = '🚀 Connect &amp; Play';
-        btnJoin.style.display = 'inline-flex';
-      }
-      if (btnLeave) btnLeave.style.display = 'none';
-      if (lobbyArea) lobbyArea.style.display = 'none';
       return;
     }
 
-    const peers = this.getOnlinePlayerCount();
-    const roleTag =
-      this.rtcRole === 'host'
-        ? '👑 Host'
-        : this.rtcRole === 'client'
-        ? '🌐 Client'
-        : this.rtcRole === 'connecting'
-        ? '⏳ P2P Connecting...'
-        : '💻 LAN/Tab';
+    const humans = this.getHumanPlayerCount();
+    const roleTag = this.rtcRole === 'connecting'
+      ? '⏳'
+      : this.transportMode === 'cf-ws'
+      ? '⚡'
+      : this.transportMode === 'cloud-wss'
+      ? '☁️'
+      : '💻';
+    const roomLabel = this.roomCode || this.roomId;
 
     if (netBadge) {
       netBadge.style.display = 'inline-flex';
       netBadge.style.cursor = 'pointer';
-      netBadge.title = 'Click to open Live Scoreboard (Tab)';
-      netBadge.textContent = `🌐 ${this.roomId} [${roleTag}] (${peers}/${this.maxPlayers}P) • ${this.lastMeasuredPing}ms • ⚔️${this.kills}`;
-    }
-
-    if (modalStatus) {
-      modalStatus.textContent = `✅ Connected to room "${this.roomId}" (${roleTag}) • Players: ${peers}/${this.maxPlayers} • Ping: ${this.lastMeasuredPing}ms`;
-      modalStatus.style.color = '#4ade80';
-    }
-
-    if (btnJoin) {
-      btnJoin.innerHTML = `✅ Connected (${this.roomId})`;
-    }
-    if (btnLeave) {
-      btnLeave.style.display = 'inline-flex';
-    }
-    if (lobbyArea) {
-      lobbyArea.style.display = 'block';
-    }
-    if (countEl) {
-      countEl.textContent = `${peers} / ${this.maxPlayers}`;
-    }
-    if (playersListEl) {
-      const myTm = this.getTeamMeta(this.team);
-      let html = `
-        <div class="net-player-item" style="display:flex; justify-content:space-between; align-items:center; padding:5px 8px; margin-bottom:4px; background:rgba(56,189,248,0.12); border-radius:6px; border:1px solid rgba(56,189,248,0.3);">
-          <span><strong style="color:${myTm.color};">●</strong> ${this.escapeHtml(this.playerName)} <em style="font-size:10px; color:#38bdf8;">(You - ${roleTag})</em></span>
-          <span style="font-size:11px; color:#94a3b8;">❤️ 100 HP</span>
-        </div>
-      `;
-      for (const peer of this.remotePeers.values()) {
-        const tm = this.getTeamMeta(peer.team);
-        html += `
-          <div class="net-player-item" style="display:flex; justify-content:space-between; align-items:center; padding:5px 8px; margin-bottom:4px; background:rgba(15,23,42,0.6); border-radius:6px; border:1px solid rgba(148,163,184,0.2);">
-            <span><strong style="color:${tm.color};">●</strong> ${this.escapeHtml(peer.name)}</span>
-            <span style="font-size:11px; color:#4ade80;">❤️ ${peer.health ?? 100} HP</span>
-          </div>
-        `;
-      }
-      playersListEl.innerHTML = html;
+      netBadge.title = 'Skor Tablosunu Aç (~)';
+      netBadge.textContent = `${roleTag} ${roomLabel} (${humans}/${this.maxPlayers}) • ${this.lastMeasuredPing || 0}ms`;
     }
   }
 }
@@ -11591,6 +12348,8 @@
       bar.className = 'ingame-utility-bar';
       bar.innerHTML = `
         <span id="hud-fps-readout" class="hud-fps-readout">${this.engine?.currentFps || 60} FPS</span>
+        <button id="net-status-pill" type="button" class="hud-util-btn" style="display:none;" title="Skor Tablosu">☁️ --</button>
+        <button id="hud-btn-multiplayer" type="button" class="hud-util-btn active" title="Multiplayer Lobi (Hızlı Eşleşme & Arkadaş Odası)">🌐 Multiplayer</button>
         <button id="hud-btn-fps-booster" type="button" class="hud-util-btn ${this.engine?.fpsBoosterEnabled ? 'active' : ''}" title="FPS Booster (Disable shadows and heavy effects for higher FPS)">
           ${this.engine?.fpsBoosterEnabled ? '⚡ FPS Booster: ON' : '⚡ FPS Booster: OFF'}
         </button>
@@ -11599,6 +12358,14 @@
         </button>
       `;
       container.appendChild(bar);
+      bar.querySelector('#net-status-pill')?.addEventListener('click', (e) => {
+        e.stopPropagation();
+        this.network?.toggleScoreboard();
+      });
+      bar.querySelector('#hud-btn-multiplayer')?.addEventListener('click', (e) => {
+        e.stopPropagation();
+        this.network?.openLobbyModal();
+      });
       bar.querySelector('#hud-btn-fps-booster')?.addEventListener('click', (e) => {
         e.stopPropagation();
         this.engine?.toggleFpsBooster();
@@ -11645,10 +12412,12 @@
       this.setMobileControlsEnabled(true);
       this.closeMobilePrompt();
       this.engine?.showToast('📱 Mobile touch controls enabled!', 2.8);
+      this.network?.handleInitialStartup();
     });
     prompt.querySelector('#btn-mob-prompt-no')?.addEventListener('click', () => {
       this.setMobileControlsEnabled(false);
       this.closeMobilePrompt();
+      this.network?.handleInitialStartup();
     });
   }
 
